@@ -1,0 +1,183 @@
+version: "3.9"
+
+x-restart: &restart
+  restart: unless-stopped
+
+x-logging: &logging
+  logging:
+    driver: "json-file"
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  # ─── Infrastructure ────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    <<: [*restart, *logging]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  postgres:
+    image: timescale/timescaledb:latest-pg15
+    <<: [*restart, *logging]
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-vigilancia}
+      POSTGRES_USER: ${POSTGRES_USER:-vigilancia}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./services/api/migrations/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-vigilancia}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    <<: [*restart, *logging]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD:-minioadmin}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    command: server /data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── MediaMTX — RTSP relay ─────────────────────────────────────────
+  mediamtx:
+    image: bluenviron/mediamtx:latest
+    <<: [*restart, *logging]
+    # NOTE: In production with real cameras on a LAN, you may need to change this to:
+    # network_mode: host
+    # For Docker development/testing, use default bridge network
+    ports:
+      - "8554:8554"
+      - "8888:8888"
+    volumes:
+      - ./mediamtx/mediamtx.yml:/mediamtx.yml
+
+  # ─── Ingestion workers ─────────────────────────────────────────────
+  ingestion:
+    build:
+      context: .
+      dockerfile: services/ingestion/Dockerfile
+    <<: [*restart, *logging]
+    depends_on:
+      redis:
+        condition: service_healthy
+      mediamtx:
+        condition: service_started
+    environment:
+      REDIS_URL: redis://redis:6379
+      CAMERAS_CONFIG: /config/cameras.json
+      MOCK_FRAMES: "true"
+    volumes:
+      - ./data/cameras.json:/config/cameras.json:ro
+      - /tmp/frames:/tmp/frames
+    deploy:
+      resources:
+        limits:
+          cpus: "4"
+          memory: 2G
+
+  # ─── AI Engine ─────────────────────────────────────────────────────
+  ai_engine:
+    build:
+      context: .
+      dockerfile: services/ai_engine/Dockerfile
+    <<: [*restart, *logging]
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      REDIS_URL: redis://redis:6379
+      MODEL_PATH: /models
+      CONFIDENCE_THRESHOLD: "0.55"
+      DEVICE: ${AI_DEVICE:-cpu}   # Set to 'cuda:0' if GPU available
+    volumes:
+      - ./data/models:/models:ro
+      - /tmp/frames:/tmp/frames
+    deploy:
+      resources:
+        limits:
+          cpus: "8"
+          memory: 4G
+
+  # ─── Alert Engine ──────────────────────────────────────────────────
+  alert_engine:
+    build:
+      context: .
+      dockerfile: services/alert_engine/Dockerfile
+    <<: [*restart, *logging]
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      REDIS_URL: redis://redis:6379
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-vigilancia}:${POSTGRES_PASSWORD:-changeme}@postgres/${POSTGRES_DB:-vigilancia}
+      MINIO_URL: http://minio:9000
+      MINIO_USER: ${MINIO_USER:-minioadmin}
+      MINIO_PASSWORD: ${MINIO_PASSWORD:-minioadmin}
+      CLIP_DURATION_SECONDS: "10"
+      CORRELATION_WINDOW_SECONDS: "30"
+
+  # ─── API ───────────────────────────────────────────────────────────
+  api:
+    build:
+      context: .
+      dockerfile: services/api/Dockerfile
+    <<: [*restart, *logging]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      REDIS_URL: redis://redis:6379
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-vigilancia}:${POSTGRES_PASSWORD:-changeme}@postgres/${POSTGRES_DB:-vigilancia}
+      MINIO_URL: http://minio:9000
+      MINIO_USER: ${MINIO_USER:-minioadmin}
+      MINIO_PASSWORD: ${MINIO_PASSWORD:-minioadmin}
+      SECRET_KEY: ${SECRET_KEY:-supersecretkey}
+      CAMERAS_CONFIG: /config/cameras.json
+    volumes:
+      - ./data/cameras.json:/config/cameras.json:ro
+    ports:
+      - "8000:8000"
+
+  # ─── Nginx ─────────────────────────────────────────────────────────
+  nginx:
+    image: nginx:alpine
+    <<: [*restart, *logging]
+    depends_on:
+      - api
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+
+volumes:
+  redis_data:
+  postgres_data:
+  minio_data:

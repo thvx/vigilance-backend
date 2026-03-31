@@ -1,0 +1,7 @@
+redis[hiredis]==5.0.4
+asyncpg==0.29.0
+sqlalchemy[asyncio]==2.0.30
+minio==7.2.7
+opencv-python-headless==4.9.0.80
+numpy==1.26.4
+Pillow==10.3.0

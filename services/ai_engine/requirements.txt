@@ -1,0 +1,8 @@
+ultralytics==8.2.18
+torch==2.3.0
+torchvision==0.18.0
+onnxruntime==1.18.0       # CPU fallback — swap for onnxruntime-gpu on CUDA hosts
+opencv-python-headless==4.9.0.80
+redis[hiredis]==5.0.4
+numpy==1.26.4
+Pillow==10.3.0
