@@ -95,9 +95,9 @@ async def _start_redis_subscriber(redis) -> None:
 @router.websocket("/live")
 async def websocket_live(
     ws: WebSocket,
-    token: str = Query(...),
+    token: str = Query(..., description="JWT token para autenticación"),
 ):
-    # Authenticate before accepting
+    """Conexión WebSocket para eventos en tiempo real: nuevas alertas y cambios de estado de cámaras. Incluir token en query param."""
     try:
         jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
     except JWTError:

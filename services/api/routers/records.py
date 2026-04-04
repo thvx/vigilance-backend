@@ -47,24 +47,21 @@ class RecordsListResponse(BaseModel):
 
 
 # ── Endpoints ─────────────────────────────────────────────────────
-@router.get("", response_model=RecordsListResponse)
+@router.get("", response_model=RecordsListResponse, summary="Buscar registros históricos")
 async def list_records(
     request: Request,
     _user: CurrentUser = Depends(get_current_user),
-    camera_id: Optional[str] = Query(None),
-    crime_type: Optional[list[str]] = Query(None),
-    severity: Optional[list[str]] = Query(None),
-    validation: Optional[list[str]] = Query(None),
-    date_from: Optional[str] = Query(None),
-    date_to: Optional[str] = Query(None),
-    search: Optional[str] = Query(None),
+    camera_id: Optional[str] = Query(None, description="Filtrar por cámara"),
+    crime_type: Optional[list[str]] = Query(None, description="Filtrar por tipo de delito"),
+    severity: Optional[list[str]] = Query(None, description="Filtrar por severidad"),
+    validation: Optional[list[str]] = Query(None, description="Filtrar por estado de validación"),
+    date_from: Optional[str] = Query(None, description="Fecha inicio (ISO 8601)"),
+    date_to: Optional[str] = Query(None, description="Fecha fin (ISO 8601)"),
+    search: Optional[str] = Query(None, description="Búsqueda por cámara o ubicación"),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
 ):
-    """
-    List historical records (archived alerts with evidence).
-    Same filters as /api/alerts but includes archived data.
-    """
+    """Búsqueda de registros históricos (alertas archivadas) con los mismos filtros que /api/alerts. Retorna {data, total, page, page_size}."""
     conditions = ["1=1"]
     params: dict = {}
 
@@ -123,13 +120,13 @@ async def list_records(
     )
 
 
-@router.get("/{record_id}", response_model=HistoricalRecord)
+@router.get("/{record_id}", response_model=HistoricalRecord, summary="Obtener detalles de un registro")
 async def get_record(
     record_id: str,
     request: Request,
     _user: CurrentUser = Depends(get_current_user),
 ):
-    """Returns a single record with all metadata."""
+    """Retorna información completa de un registro histórico (alerta archivada)."""
     sql = "SELECT * FROM alerts WHERE id = :id"
 
     async with request.app.state.db_session() as session:
@@ -141,16 +138,13 @@ async def get_record(
     return _row_to_record(row)
 
 
-@router.get("/{record_id}/clip")
+@router.get("/{record_id}/clip", summary="Descargar clip de video")
 async def get_record_clip(
     record_id: str,
     request: Request,
     _user: CurrentUser = Depends(get_current_user),
 ):
-    """
-    Stream the video clip for a record.
-    Returns MP4 video stream.
-    """
+    """Descarga el clip de video en formato MP4 de un registro. Requiere MinIO configurado."""
     sql = "SELECT clip_url FROM alerts WHERE id = :id"
 
     async with request.app.state.db_session() as session:
@@ -162,21 +156,10 @@ async def get_record_clip(
     if not row:
         raise HTTPException(status_code=404, detail="Clip not available")
 
-    # In production: download from MinIO and stream
-    # For now, return a placeholder error
     raise HTTPException(
         status_code=501,
         detail="Clip streaming not yet implemented—configure MinIO S3 backend"
     )
-
-    # Example with MinIO (commented out—requires minio library):
-    # from minio import Minio
-    # minio_client = Minio(...)
-    # try:
-    #     response = minio_client.get_object("alerts", clip_url)
-    #     return StreamingResponse(response, media_type="video/mp4")
-    # except Exception as e:
-    #     raise HTTPException(status_code=500, detail=str(e))
 
 
 # ── Helper functions ─────────────────────────────────────────────

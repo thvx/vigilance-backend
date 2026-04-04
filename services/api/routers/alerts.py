@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 
 from routers.auth import CurrentUser, get_current_user, require_role
@@ -23,6 +23,7 @@ router = APIRouter()
 
 # ── Response schemas ──────────────────────────────────────────────
 class AlertOut(BaseModel):
+    """Información completa de una alerta de seguridad."""
     id:                str
     camera_id:         str
     camera_name:       str
@@ -39,18 +40,40 @@ class AlertOut(BaseModel):
     validated_by:      Optional[str]
     validated_at:      Optional[str]
 
+    class Config:
+        json_schema_extra = {
+            "example": {
+                "id": "alert-2026-0342",
+                "camera_id": "CAM001",
+                "camera_name": "Entrada Principal",
+                "location": "Av. Principal, Centro",
+                "crime_type": "assault",
+                "severity": "high",
+                "confidence": 0.94,
+                "timestamp": "2026-04-03T14:35:22.123456Z",
+                "thumbnail_url": "/alerts/2026-0342/thumb.jpg",
+                "clip_url": "/alerts/2026-0342/clip.mp4",
+                "pa_triggered": True,
+                "related_cameras": ["CAM002", "CAM003"],
+                "validation_status": "pending",
+                "validated_by": None,
+                "validated_at": None
+            }
+        }
+
 
 class ValidationPatch(BaseModel):
-    status: str   # confirmed | false_positive
+    """Solicitud para validar o rechazar una alerta."""
+    status: str = Field(..., description="confirmed (alerta confirmada) | false_positive (falsa alarma)")
 
 
 # ── Endpoints ─────────────────────────────────────────────────────
-@router.get("/active", response_model=list[AlertOut])
+@router.get("/active", response_model=list[AlertOut], summary="Alertas activas (últimas 24h)")
 async def get_active_alerts(
     request: Request,
     _user: CurrentUser = Depends(get_current_user),
 ):
-    """Returns unresolved alerts from the last 24 hours."""
+    """Retorna alertas sin resolver de las últimas 24 horas, ordenadas por antigüedad (máx 200)."""
     sql = """
         SELECT * FROM alerts
         WHERE timestamp > NOW() - INTERVAL '24 hours'
@@ -63,24 +86,21 @@ async def get_active_alerts(
     return [_row_to_alert(r) for r in rows]
 
 
-@router.get("", response_model=dict)
+@router.get("", response_model=dict, summary="Búsqueda avanzada de alertas")
 async def list_alerts(
     request:    Request,
     _user:      CurrentUser = Depends(get_current_user),
-    camera_id:  Optional[str] = Query(None),
-    crime_type: Optional[list[str]] = Query(None),
-    severity:   Optional[list[str]] = Query(None),
-    validation: Optional[list[str]] = Query(None),
-    date_from:  Optional[str] = Query(None),
-    date_to:    Optional[str] = Query(None),
-    search:     Optional[str] = Query(None),
-    page:       int = Query(1, ge=1),
-    page_size:  int = Query(50, ge=1, le=200),
+    camera_id:  Optional[str] = Query(None, description="ID o nombre de cámara"),
+    crime_type: Optional[list[str]] = Query(None, description="assault, robbery, armed_threat, vandalism, intrusion, suspicious"),
+    severity:   Optional[list[str]] = Query(None, description="critical, high, medium, low"),
+    validation: Optional[list[str]] = Query(None, description="pending, confirmed, false_positive"),
+    date_from:  Optional[str] = Query(None, description="ISO 8601 (2026-04-01)"),
+    date_to:    Optional[str] = Query(None, description="ISO 8601 (2026-04-03)"),
+    search:     Optional[str] = Query(None, description="Búsqueda por ID, cámara o ubicación"),
+    page:       int = Query(1, description="Página (desde 1)", ge=1),
+    page_size:  int = Query(50, description="Registros por página (1-200)", ge=1, le=200),
 ):
-    """
-    Advanced filtered alert listing with pagination.
-    Returns {total, page, items: [...]}
-    """
+    """Búsqueda de alertas con filtros avanzados, rango de fechas y paginación. Retorna {total, page, page_size, items}."""
     conditions = ["1=1"]
     params: dict = {}
 
@@ -138,12 +158,13 @@ async def list_alerts(
     }
 
 
-@router.get("/{alert_id}", response_model=AlertOut)
+@router.get("/{alert_id}", response_model=AlertOut, summary="Obtener detalles de una alerta")
 async def get_alert(
     alert_id: str,
     request:  Request,
     _user:    CurrentUser = Depends(get_current_user),
 ):
+    """Retorna información completa de una alerta específica incluyendo metadatos y evidencia."""
     async with request.app.state.db_session() as session:
         row = (await session.execute(
             text("SELECT * FROM alerts WHERE id = :id"),
@@ -154,13 +175,14 @@ async def get_alert(
     return _row_to_alert(row)
 
 
-@router.patch("/{alert_id}/validate", response_model=AlertOut)
+@router.patch("/{alert_id}/validate", response_model=AlertOut, summary="Validar o rechazar una alerta")
 async def validate_alert(
     alert_id: str,
     body:     ValidationPatch,
     request:  Request,
     user:     CurrentUser = Depends(require_role("supervisor")),
 ):
+    """Actualiza el estado de validación (confirmed/false_positive) de una alerta. Requiere rol supervisor o superior."""
     if body.status not in ("confirmed", "false_positive"):
         raise HTTPException(status_code=422, detail="Invalid validation status")
 

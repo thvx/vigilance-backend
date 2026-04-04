@@ -45,19 +45,19 @@ CRIME_LABELS = {
 }
 
 
-@router.get("/alerts/excel")
+@router.get("/alerts/excel", summary="Exportar alertas a Excel")
 async def export_alerts_excel(
     request:    Request,
     _user:      CurrentUser = Depends(require_role("operator")),
-    camera_id:  Optional[str] = Query(None),
-    crime_type: Optional[list[str]] = Query(None),
-    severity:   Optional[list[str]] = Query(None),
-    validation: Optional[list[str]] = Query(None),
-    date_from:  Optional[str] = Query(None),
-    date_to:    Optional[str] = Query(None),
-    search:     Optional[str] = Query(None),
+    camera_id:  Optional[str] = Query(None, description="Filtrar por cámara"),
+    crime_type: Optional[list[str]] = Query(None, description="Filtrar por tipo de delito"),
+    severity:   Optional[list[str]] = Query(None, description="Filtrar por severidad"),
+    validation: Optional[list[str]] = Query(None, description="Filtrar por estado de validación"),
+    date_from:  Optional[str] = Query(None, description="Fecha inicio (ISO 8601)"),
+    date_to:    Optional[str] = Query(None, description="Fecha fin (ISO 8601)"),
+    search:     Optional[str] = Query(None, description="Búsqueda por cámara o ubicación"),
 ):
-    """Export filtered alerts to Excel (.xlsx)."""
+    """Exporta alertas filtradas a archivo Excel (.xlsx) con información completa. Requiere rol operator o superior."""
     rows = await _fetch_alerts(request, camera_id, crime_type, severity, validation, date_from, date_to, search)
 
     wb = openpyxl.Workbook()
@@ -113,13 +113,13 @@ async def export_alerts_excel(
     )
 
 
-@router.get("/alerts/{alert_id}/zip")
+@router.get("/alerts/{alert_id}/zip", summary="Exportar alerta como ZIP")
 async def export_alert_zip(
     alert_id: str,
     request:  Request,
     _user:    CurrentUser = Depends(require_role("operator")),
 ):
-    """Export a single alert with metadata JSON + thumbnail as ZIP."""
+    """Exporta una alerta con metadatos JSON y miniatura como archivo ZIP. Requiere rol operator o superior."""
     async with request.app.state.db_session() as session:
         row = (await session.execute(
             text("SELECT * FROM alerts WHERE id = :id"),

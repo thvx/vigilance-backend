@@ -8,7 +8,7 @@ Video streaming endpoints for HLS, WebRTC, and RTMP streams.
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional
 
 from routers.auth import CurrentUser, get_current_user
@@ -25,9 +25,9 @@ class HLSStreamResponse(BaseModel):
 
 
 class MobileCameraRegisterRequest(BaseModel):
-    device_id: str
-    device_name: str
-    location: Optional[dict] = None  # { lat, lng }
+    device_id:  str = Field(..., description="ID único del dispositivo móvil")
+    device_name: str = Field(..., description="Nombre descriptivo de la patrulla/dispositivo")
+    location:   Optional[dict] = Field(None, description="Coordenadas GPS: {lat, lng}")
 
 
 class MobileCameraRegisterResponse(BaseModel):
@@ -38,26 +38,21 @@ class MobileCameraRegisterResponse(BaseModel):
 
 
 # ── Endpoints ─────────────────────────────────────────────────────
-@router.get("/{camera_id}/hls", response_model=HLSStreamResponse)
+@router.get("/{camera_id}/hls", response_model=HLSStreamResponse, summary="Obtener URL del stream HLS")
 async def get_hls_stream(
     camera_id: str,
     request: Request,
     _user: CurrentUser = Depends(get_current_user),
 ):
-    """
-    Returns HLS playlist URL for camera stream.
-    Stream is served by MediaMTX relay or through nginx.
-    """
+    """Retorna URL del stream HLS para una cámara, servido por MediaMTX. Retorna 503 si la cámara está offline."""
     cam = request.app.state.cameras.get(camera_id)
     if not cam:
         raise HTTPException(status_code=404, detail="Camera not found")
 
-    # Check camera status in Redis
     redis = request.app.state.redis
     status_data = await redis.client.hgetall(f"camera:status:{camera_id}")
     status = status_data.get("status", "unknown")
 
-    # HLS URL served by MediaMTX (via nginx reverse proxy)
     hls_url = f"/hls/{camera_id}/index.m3u8"
 
     if status == "offline":
@@ -73,32 +68,19 @@ async def get_hls_stream(
     )
 
 
-@router.post("/mobile/register", response_model=MobileCameraRegisterResponse)
+@router.post("/mobile/register", response_model=MobileCameraRegisterResponse, summary="Registrar cámara móvil")
 async def register_mobile_camera(
     request: Request,
     body: MobileCameraRegisterRequest,
     _user: CurrentUser = Depends(get_current_user),
 ):
-    """
-    Register a mobile camera device for streaming.
-    Returns signaling server info and RTMP ingest URL.
-
-    Usage:
-      1. Mobile app POSTs device info (device_id, device_name, location)
-      2. Backend returns RTMP URL and signaling token
-      3. Mobile app starts streaming to RTMP URL
-      4. Backend transcodes RTMP → HLS
-      5. Frontend consumes HLS URL from /api/streams/{camera_id}/hls
-    """
-    # Generate unique camera ID from device_id
+    """Registra un dispositivo móvil para streaming. Retorna RTMP URL y token para transmisión. La cámara se registra con TTL de 24h."""
     camera_id = f"mobile_{body.device_id}"
 
-    # Generate signaling token (in production: use JWT with exp)
     import time
     import secrets
     signaling_token = secrets.token_urlsafe(32)
 
-    # Store device info in Redis (TTL 24h for mobile device registry)
     await request.app.state.redis.client.hset(
         f"mobile:device:{camera_id}",
         mapping={
@@ -112,10 +94,9 @@ async def register_mobile_camera(
     )
     await request.app.state.redis.client.expire(f"mobile:device:{camera_id}", 86400)
 
-    # Return signaling info
     return MobileCameraRegisterResponse(
         camera_id=camera_id,
         signaling_token=signaling_token,
-        signaling_server='ws://localhost/ws/signaling',  # WebRTC signaling
-        rtmp_url=f"rtmp://localhost/live/{camera_id}",    # RTMP ingest
+        signaling_server='ws://localhost/ws/signaling',
+        rtmp_url=f"rtmp://localhost/live/{camera_id}",
     )

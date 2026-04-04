@@ -36,11 +36,12 @@ class CameraMetricOut(BaseModel):
     status:     str
 
 
-@router.get("/system", response_model=SystemMetrics)
+@router.get("/system", response_model=SystemMetrics, summary="Métricas agregadas del sistema")
 async def system_metrics(
     request: Request,
     _user: CurrentUser = Depends(get_current_user),
 ):
+    """Retorna estadísticas generales: cámaras online, alertas del día, FPS promedio, precisión del modelo, disponibilidad."""
     redis   = request.app.state.redis
     cameras = request.app.state.cameras
 
@@ -95,11 +96,12 @@ async def system_metrics(
     )
 
 
-@router.get("/cameras", response_model=list[CameraMetricOut])
+@router.get("/cameras", response_model=list[CameraMetricOut], summary="Métricas por cámara")
 async def camera_metrics(
     request: Request,
     _user: CurrentUser = Depends(get_current_user),
 ):
+    """Retorna FPS, latencia y estado (online/offline) para cada cámara del sistema."""
     redis   = request.app.state.redis
     cameras = request.app.state.cameras
     result  = []
