@@ -21,6 +21,7 @@ from sqlalchemy.orm import sessionmaker
 from routers import alerts, cameras, export, metrics, auth, streams, records
 from ws.live_feed import router as ws_router
 from shared.redis_client import RedisStreams
+from middleware.security import SecurityHeadersMiddleware, RequestLoggingMiddleware
 
 logging.basicConfig(
     level=logging.INFO,
@@ -108,15 +109,30 @@ ALLOWED_ORIGINS = os.environ.get("ALLOWED_ORIGINS", "").split(",") if os.environ
     "http://127.0.0.1:3000",
 ]
 
+# Configure CORS with security best practices
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["Content-Disposition", "Content-Type"],  # For file downloads
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
+    allow_headers=[
+        "Content-Type",
+        "Authorization",
+        "Accept",
+        "Origin",
+        "X-Requested-With",
+    ],
+    expose_headers=[
+        "Content-Disposition",
+        "Content-Type",
+        "Content-Length",
+    ],
     max_age=3600,  # Cache preflight 1 hour
 )
+
+# Add security headers middleware (must be after CORS)
+app.add_middleware(SecurityHeadersMiddleware)
+app.add_middleware(RequestLoggingMiddleware)
 
 # ── Routers ───────────────────────────────────────────────────────
 app.include_router(auth.router,    prefix="/api/auth",    tags=["auth"])
