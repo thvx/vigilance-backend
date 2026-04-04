@@ -59,6 +59,39 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Sistema de Vigilancia Municipal",
     version="1.0.0",
+    description="""
+## 📹 API de Vigilancia Municipal
+
+Sistema integral de gestión de alertas de seguridad con:
+
+### Características principales
+- **Gestión de cámaras**: Monitoreo en tiempo real de múltiples cámaras IP/RTSP
+- **Detección de amenazas**: IA para detectar asaltos, robos, intrusiones, vandalismo
+- **Sistema de alertas**: Alertas en tiempo real con validación manual
+- **Registros históricos**: Almacenamiento y búsqueda de eventos
+- **Exportación**: Reportes en Excel y archivos ZIP con evidencia
+- **WebSocket en vivo**: Eventos en tiempo real via WebSocket
+- **Autenticación**: JWT con control de acceso basado en roles (RBAC)
+
+### Roles y permisos
+- **admin**: Acceso total al sistema
+- **supervisor**: Puede validar alertas + acceso a todos los datos
+- **operator**: Puede exportar datos + acceso de lectura
+
+### Documentación interactiva
+- Swagger UI: http://localhost:8000/api/docs
+- ReDoc: http://localhost:8000/api/redoc
+
+### Autenticación
+Todos los endpoints requieren token JWT excepto `/api/auth/token`.
+Incluir en header: `Authorization: Bearer <token>`
+
+### Rate limiting
+No aplicado (configurar en nginx para producción)
+
+### Versión de API
+v1.0.0 - Abril 2026
+    """,
     docs_url="/api/docs",
     redoc_url="/api/redoc",
     lifespan=lifespan,

@@ -6,7 +6,7 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 
 -- ─── Alerts ──────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS alerts (
-    id               UUID        PRIMARY KEY DEFAULT uuid_generate_v4(),
+    id               UUID        NOT NULL DEFAULT uuid_generate_v4(),
     camera_id        TEXT        NOT NULL,
     camera_name      TEXT        NOT NULL,
     location         TEXT        NOT NULL,
@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS alerts (
     related_cameras  JSONB       NOT NULL DEFAULT '[]',
     validated_by     TEXT,
     validated_at     TIMESTAMPTZ,
-    validation_status TEXT       DEFAULT 'pending'   -- pending | confirmed | false_positive
+    validation_status TEXT       DEFAULT 'pending',   -- pending | confirmed | false_positive
+    PRIMARY KEY (timestamp, id)
 );
 
 -- TimescaleDB hypertable for efficient time-range queries
@@ -61,6 +62,6 @@ CREATE TABLE IF NOT EXISTS users (
 INSERT INTO users (username, password_hash, role)
 VALUES (
     'admin',
-    '$2b$12$LQv3c1yqBWVHxkd0LQ1Tc.IkHM3nCvqX9X7t6nJpL5kT7mW8oNFKe',
+    '$2b$12$RV.rJEfV.cIm2oploYGnA.fguTHYv0AIaCHhHsHdPGJkAWn3On07C',
     'admin'
 ) ON CONFLICT (username) DO NOTHING;

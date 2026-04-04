@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from jose import JWTError, jwt
 from passlib.context import CryptContext
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 
 SECRET_KEY  = os.environ.get("SECRET_KEY", "change_me")
@@ -30,24 +30,37 @@ ROLE_HIERARCHY = {"admin": 3, "supervisor": 2, "operator": 1}
 
 # ── Schemas ────────────────────────────────────────────────────────
 class Token(BaseModel):
+    """JWT authentication token response."""
     access_token: str
     token_type:   str = "bearer"
     role:         str
     username:     str
 
+    class Config:
+        json_schema_extra = {
+            "example": {
+                "access_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI1MzBkMzg3Yi1kOWU4LTQxMzctOWZjZC0yMmFhOGU5ZWI4ZmQiLCJ1c2VybmFtZSI6ImFkbWluIiwicm9sZSI6ImFkbWluIiwiZXhwIjoxNzEyMjEyODAwfQ.xR8Z...",
+                "token_type": "bearer",
+                "role": "admin",
+                "username": "admin"
+            }
+        }
+
 
 class CurrentUser(BaseModel):
+    """Current authenticated user information."""
     user_id:  str
     username: str
     role:     str
 
 
 # ── Token endpoint ─────────────────────────────────────────────────
-@router.post("/token", response_model=Token)
+@router.post("/token", response_model=Token, summary="Autenticar y obtener token JWT")
 async def login(
     form: Annotated[OAuth2PasswordRequestForm, Depends()],
     request: Request,
 ):
+    """Autentica un usuario y retorna un token JWT válido por 8 horas. Incluir token en header Authorization para acceso a otros endpoints."""
     async with request.app.state.db_session() as session:
         row = (await session.execute(
             text("SELECT id, password_hash, role FROM users WHERE username = :u AND active = TRUE"),
