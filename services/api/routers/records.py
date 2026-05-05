@@ -1,183 +1,175 @@
 """
 services/api/routers/records.py
 ────────────────────────────────
-Historical records endpoints for archived alerts, clips, and evidence.
-  GET  /api/records                        — List records with filtering
-  GET  /api/records/{id}                   — Record detail
-  GET  /api/records/{id}/clip              — Video clip stream (mp4)
+Historical records endpoints (modo MOCK estable con filtros correctos)
 """
+
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Optional
-
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from typing import Optional, List
+from fastapi import APIRouter, Query
 from pydantic import BaseModel
-from sqlalchemy import text
 
-from routers.auth import CurrentUser, get_current_user
+from mock_data import generate_mock_alerts
 
-router = APIRouter()
+router = APIRouter(prefix="/api/records", tags=["records"])
 
 
-# ── Response schemas ──────────────────────────────────────────────
+# 🔥 GENERAR UNA SOLA VEZ (CLAVE)
+MOCK_RECORDS = generate_mock_alerts(200)
+
+
+# ── Schemas ──────────────────────────────────────────────
+
 class HistoricalRecord(BaseModel):
     id: str
     camera_id: str
     camera_name: str
     location: str
     crime_type: str
-    severity: str
-    confidence: float
+
+    severity: Optional[str] = "medium"
+    confidence: float = 0.0
     timestamp: str
+
     thumbnail_url: Optional[str] = None
     clip_url: Optional[str] = None
     pa_triggered: bool = False
-    validation_status: str
+
+    validation_status: Optional[str] = "pending"
     validated_by: Optional[str] = None
     validated_at: Optional[str] = None
 
 
 class RecordsListResponse(BaseModel):
-    data: list[HistoricalRecord]
+    data: List[HistoricalRecord]
     total: int
     page: int
     page_size: int
 
 
-# ── Endpoints ─────────────────────────────────────────────────────
-@router.get("", response_model=RecordsListResponse, summary="Buscar registros históricos")
+# ── 🧠 MAPEO ESPAÑOL → INGLÉS (FIX PRINCIPAL) ─────────────────
+
+CRIME_MAP = {
+    "robo": "robbery",
+    "hurto": "theft",
+    "agresion": "assault",
+    "vandalismo": "vandalism",
+
+    # fallback por si ya viene en inglés
+    "robbery": "robbery",
+    "theft": "theft",
+    "assault": "assault",
+    "vandalism": "vandalism",
+}
+
+
+# ── Helpers ──────────────────────────────────────────────
+
+def parse_csv(param: Optional[str]) -> Optional[List[str]]:
+    if not param:
+        return None
+    return [p.strip().lower() for p in param.split(",") if p.strip()]
+
+
+def map_crime_types(types: Optional[List[str]]) -> Optional[List[str]]:
+    """Convierte crime_types del frontend (ES) a formato mock (EN)"""
+    if not types:
+        return None
+    return [CRIME_MAP.get(t, t) for t in types]
+
+
+# ── ENDPOINT PRINCIPAL ─────────────────────────────────
+
+@router.get("", response_model=RecordsListResponse)
 async def list_records(
-    request: Request,
-    _user: CurrentUser = Depends(get_current_user),
-    camera_id: Optional[str] = Query(None, description="Filtrar por cámara"),
-    crime_type: Optional[list[str]] = Query(None, description="Filtrar por tipo de delito"),
-    severity: Optional[list[str]] = Query(None, description="Filtrar por severidad"),
-    validation: Optional[list[str]] = Query(None, description="Filtrar por estado de validación"),
-    date_from: Optional[str] = Query(None, description="Fecha inicio (ISO 8601)"),
-    date_to: Optional[str] = Query(None, description="Fecha fin (ISO 8601)"),
-    search: Optional[str] = Query(None, description="Búsqueda por cámara o ubicación"),
+    camera_id: Optional[str] = None,
+    crime_type: Optional[str] = None,
+    severity: Optional[str] = None,
+    validation: Optional[str] = None,
+    search: Optional[str] = None,
+
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
 ):
-    """Búsqueda de registros históricos (alertas archivadas) con los mismos filtros que /api/alerts. Retorna {data, total, page, page_size}."""
-    conditions = ["1=1"]
-    params: dict = {}
+    records = MOCK_RECORDS  # 🔥 YA NO SE REGENERA
 
-    if camera_id:
-        conditions.append("(camera_id = :camera_id OR camera_name ILIKE :cam_search OR location ILIKE :cam_search)")
-        params["camera_id"] = camera_id
-        params["cam_search"] = f"%{camera_id}%"
+    # ── PARSE ─────────────────
+    crime_types_raw = parse_csv(crime_type)
+    crime_types = map_crime_types(crime_types_raw)  # 🔥 FIX AQUÍ
 
-    if crime_type:
-        conditions.append("crime_type = ANY(:crime_types)")
-        params["crime_types"] = crime_type
+    severities = parse_csv(severity)
+    validations = parse_csv(validation)
 
-    if severity:
-        conditions.append("severity = ANY(:severities)")
-        params["severities"] = severity
+    # ── DEBUG ─────────────────
+    print("🔥 FILTER DEBUG:")
+    print("crime_types (raw):", crime_types_raw)
+    print("crime_types (mapped):", crime_types)
+    print("validation:", validations)
+    print("search:", search)
 
-    if validation:
-        conditions.append("validation_status = ANY(:validations)")
-        params["validations"] = validation
+    # ── FILTROS BACKEND ─────────────────
 
-    if date_from:
-        conditions.append("timestamp >= :date_from")
-        params["date_from"] = date_from
+    def match(record):
 
-    if date_to:
-        conditions.append("timestamp <= :date_to")
-        params["date_to"] = date_to
+        if camera_id and record.get("camera_id") != camera_id:
+            return False
 
-    if search:
-        conditions.append("(camera_name ILIKE :search OR location ILIKE :search OR crime_type ILIKE :search)")
-        params["search"] = f"%{search}%"
+        # 🔥 FIX CRIME TYPE (YA MAPEADO)
+        if crime_types:
+            record_type = record.get("crime_type", "").lower()
+            if record_type not in crime_types:
+                return False
 
-    where_clause = " AND ".join(conditions)
-    offset = (page - 1) * page_size
+        if severities:
+            record_severity = record.get("severity", "medium").lower()
+            if record_severity not in severities:
+                return False
 
-    count_sql = f"SELECT COUNT(*) FROM alerts WHERE {where_clause}"
-    data_sql = f"""
-        SELECT * FROM alerts
-        WHERE {where_clause}
-        ORDER BY timestamp DESC
-        LIMIT :limit OFFSET :offset
-    """
-    params["limit"] = page_size
-    params["offset"] = offset
+        # 🔥 FIX VALIDATION
+        if validations:
+            record_status = record.get("validation_status", "pending").lower()
+            if record_status not in validations:
+                return False
 
-    async with request.app.state.db_session() as session:
-        total = (await session.execute(text(count_sql), params)).scalar() or 0
-        rows = (await session.execute(text(data_sql), params)).mappings().all()
+        # 🔥 SEARCH
+        if search:
+            s = search.lower()
+            if not (
+                s in record.get("camera_name", "").lower()
+                or s in record.get("location", "").lower()
+                or s in record.get("crime_type", "").lower()
+                or s in record.get("id", "").lower()
+            ):
+                return False
 
-    records = [_row_to_record(r) for r in rows]
+        return True
+
+    filtered = list(filter(match, records))
+
+    # ── PAGINACIÓN ─────────────────
+
+    total = len(filtered)
+
+    start = (page - 1) * page_size
+    end = start + page_size
+
+    paginated = filtered[start:end]
+
     return RecordsListResponse(
-        data=records,
+        data=paginated,
         total=total,
         page=page,
         page_size=page_size,
     )
 
 
-@router.get("/{record_id}", response_model=HistoricalRecord, summary="Obtener detalles de un registro")
-async def get_record(
-    record_id: str,
-    request: Request,
-    _user: CurrentUser = Depends(get_current_user),
-):
-    """Retorna información completa de un registro histórico (alerta archivada)."""
-    sql = "SELECT * FROM alerts WHERE id = :id"
+# ── DETALLE ─────────────────────────────────────────────
 
-    async with request.app.state.db_session() as session:
-        row = (await session.execute(text(sql), {"id": record_id})).mappings().first()
+@router.get("/{record_id}", response_model=HistoricalRecord)
+async def get_record(record_id: str):
+    for r in MOCK_RECORDS:
+        if r.get("id") == record_id:
+            return r
 
-    if not row:
-        raise HTTPException(status_code=404, detail="Record not found")
-
-    return _row_to_record(row)
-
-
-@router.get("/{record_id}/clip", summary="Descargar clip de video")
-async def get_record_clip(
-    record_id: str,
-    request: Request,
-    _user: CurrentUser = Depends(get_current_user),
-):
-    """Descarga el clip de video en formato MP4 de un registro. Requiere MinIO configurado."""
-    sql = "SELECT clip_url FROM alerts WHERE id = :id"
-
-    async with request.app.state.db_session() as session:
-        row = (await session.execute(text(sql), {"id": record_id})).scalar()
-
-    if not row:
-        raise HTTPException(status_code=404, detail="Record not found")
-
-    if not row:
-        raise HTTPException(status_code=404, detail="Clip not available")
-
-    raise HTTPException(
-        status_code=501,
-        detail="Clip streaming not yet implemented—configure MinIO S3 backend"
-    )
-
-
-# ── Helper functions ─────────────────────────────────────────────
-def _row_to_record(row) -> HistoricalRecord:
-    """Convert database row to HistoricalRecord."""
-    return HistoricalRecord(
-        id=row.id,
-        camera_id=row.camera_id,
-        camera_name=row.camera_name,
-        location=row.location,
-        crime_type=row.crime_type,
-        severity=row.severity,
-        confidence=float(row.confidence or 0),
-        timestamp=row.timestamp.isoformat() if hasattr(row.timestamp, 'isoformat') else str(row.timestamp),
-        thumbnail_url=row.thumbnail_url,
-        clip_url=row.clip_url,
-        pa_triggered=row.pa_triggered or False,
-        validation_status=row.validation_status or "pending",
-        validated_by=row.validated_by,
-        validated_at=row.validated_at.isoformat() if row.validated_at and hasattr(row.validated_at, 'isoformat') else None,
-    )
+    return {"detail": "Record not found"}

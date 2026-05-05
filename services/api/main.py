@@ -1,156 +1,198 @@
-"""
-services/api/main.py
-─────────────────────
-FastAPI application factory.
-Registers routers, lifespan events, CORS, and exception handlers.
-"""
 from __future__ import annotations
 
-import json
 import logging
-import os
+import asyncio
 from contextlib import asynccontextmanager
-from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Body, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.orm import sessionmaker
 
-from routers import alerts, cameras, export, metrics, auth, streams, records
-from ws.live_feed import router as ws_router
-from shared.redis_client import RedisStreams
-from middleware.security import SecurityHeadersMiddleware, RequestLoggingMiddleware
+# ─────────────────────────────────────────────
+# 📦 MOCK DATA
+# ─────────────────────────────────────────────
+from mock_data import (
+    generate_mock_cameras,
+    generate_mock_alerts,
+    generate_mock_prediction
+)
 
+# ─────────────────────────────────────────────
+# ⚠️ Middleware opcional
+# ─────────────────────────────────────────────
+try:
+    from middleware.security import (
+        SecurityHeadersMiddleware,
+        RequestLoggingMiddleware
+    )
+    USE_MIDDLEWARE = True
+except Exception:
+    USE_MIDDLEWARE = False
+
+# ─────────────────────────────────────────────
+# 📝 LOGGING
+# ─────────────────────────────────────────────
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
+
 log = logging.getLogger("api")
 
-DATABASE_URL  = os.environ["DATABASE_URL"]
-REDIS_URL     = os.environ["REDIS_URL"]
-CAMERAS_CFG   = os.environ.get("CAMERAS_CONFIG", "/config/cameras.json")
-
-
-# ── Application state (shared via app.state) ──────────────────────
+# ─────────────────────────────────────────────
+# 🚀 LIFESPAN
+# ─────────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup
-    cameras = json.loads(Path(CAMERAS_CFG).read_text())
-    app.state.cameras = {c["id"]: c for c in cameras}
-
-    engine = create_async_engine(DATABASE_URL, pool_size=10, echo=False)
-    app.state.db_engine = engine
-    app.state.db_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
-    redis = RedisStreams(REDIS_URL)
-    await redis.connect()
-    app.state.redis = redis
-
-    log.info("API started — %d cameras configured", len(cameras))
+    log.info("🚀 API iniciada (modo mock estable)")
     yield
+    log.info("🛑 API detenida")
 
-    # Shutdown
-    await redis.close()
-    await engine.dispose()
-
-
+# ─────────────────────────────────────────────
+# ⚡ CREAR APP (PRIMERO)
+# ─────────────────────────────────────────────
 app = FastAPI(
     title="Sistema de Vigilancia Municipal",
-    version="1.0.0",
-    description="""
-## 📹 API de Vigilancia Municipal
-
-Sistema integral de gestión de alertas de seguridad con:
-
-### Características principales
-- **Gestión de cámaras**: Monitoreo en tiempo real de múltiples cámaras IP/RTSP
-- **Detección de amenazas**: IA para detectar asaltos, robos, intrusiones, vandalismo
-- **Sistema de alertas**: Alertas en tiempo real con validación manual
-- **Registros históricos**: Almacenamiento y búsqueda de eventos
-- **Exportación**: Reportes en Excel y archivos ZIP con evidencia
-- **WebSocket en vivo**: Eventos en tiempo real via WebSocket
-- **Autenticación**: JWT con control de acceso basado en roles (RBAC)
-
-### Roles y permisos
-- **admin**: Acceso total al sistema
-- **supervisor**: Puede validar alertas + acceso a todos los datos
-- **operator**: Puede exportar datos + acceso de lectura
-
-### Documentación interactiva
-- Swagger UI: http://localhost:8000/api/docs
-- ReDoc: http://localhost:8000/api/redoc
-
-### Autenticación
-Todos los endpoints requieren token JWT excepto `/api/auth/token`.
-Incluir en header: `Authorization: Bearer <token>`
-
-### Rate limiting
-No aplicado (configurar en nginx para producción)
-
-### Versión de API
-v1.0.0 - Abril 2026
-    """,
+    version="2.3.0",
     docs_url="/api/docs",
     redoc_url="/api/redoc",
     lifespan=lifespan,
 )
 
-# ── CORS Configuration ────────────────────────────────────────────
-# Allow frontend (both dev and prod) to communicate with backend
-ALLOWED_ORIGINS = os.environ.get("ALLOWED_ORIGINS", "").split(",") if os.environ.get("ALLOWED_ORIGINS") else [
-    "http://localhost",
-    "http://localhost:5173",    # Vite dev server
-    "http://localhost:3000",    # Production fallback
-    "http://127.0.0.1",
-    "http://127.0.0.1:5173",
-    "http://127.0.0.1:3000",
-]
-
-# Configure CORS with security best practices
+# ─────────────────────────────────────────────
+# 🌍 CORS
+# ─────────────────────────────────────────────
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
+    allow_origins=["*"],
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
-    allow_headers=[
-        "Content-Type",
-        "Authorization",
-        "Accept",
-        "Origin",
-        "X-Requested-With",
-    ],
-    expose_headers=[
-        "Content-Disposition",
-        "Content-Type",
-        "Content-Length",
-    ],
-    max_age=3600,  # Cache preflight 1 hour
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
-# Add security headers middleware (must be after CORS)
-app.add_middleware(SecurityHeadersMiddleware)
-app.add_middleware(RequestLoggingMiddleware)
+# ─────────────────────────────────────────────
+# 🔐 MIDDLEWARE
+# ─────────────────────────────────────────────
+if USE_MIDDLEWARE:
+    app.add_middleware(SecurityHeadersMiddleware)
+    app.add_middleware(RequestLoggingMiddleware)
 
-# ── Routers ───────────────────────────────────────────────────────
-app.include_router(auth.router,    prefix="/api/auth",    tags=["auth"])
-app.include_router(cameras.router, prefix="/api/cameras", tags=["cameras"])
-app.include_router(alerts.router,  prefix="/api/alerts",  tags=["alerts"])
-app.include_router(metrics.router, prefix="/api/metrics", tags=["metrics"])
-app.include_router(export.router,  prefix="/api/export",  tags=["export"])
-app.include_router(records.router, prefix="/api/records", tags=["records"])
-app.include_router(streams.router, prefix="/api/streams", tags=["streams"])
-app.include_router(ws_router,      prefix="/ws",          tags=["websocket"])
+# ─────────────────────────────────────────────
+# 📦 ROUTERS (DESPUÉS DE CREAR APP)
+# ─────────────────────────────────────────────
+from routers import records
 
-# ── Global exception handler ──────────────────────────────────────
-@app.exception_handler(Exception)
-async def _global_handler(request: Request, exc: Exception) -> JSONResponse:
-    log.error("Unhandled error: %s", exc, exc_info=True)
-    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+app.include_router(records.router)
 
+# ─────────────────────────────────────────────
+# 🔐 AUTH
+# ─────────────────────────────────────────────
+@app.post("/api/auth/login", tags=["auth"])
+async def login(data: dict = Body(...)):
 
+    if (
+        data.get("username") == "admin"
+        and data.get("password") == "1234"
+    ):
+        return {
+            "access_token": "fake-jwt-token-123456",
+            "token_type": "bearer",
+            "role": "admin"
+        }
+
+    return JSONResponse(
+        status_code=401,
+        content={"detail": "Credenciales incorrectas"}
+    )
+
+# ─────────────────────────────────────────────
+# 📹 CAMERAS
+# ─────────────────────────────────────────────
+@app.get("/api/cameras", tags=["cameras"])
+async def get_cameras():
+    return generate_mock_cameras()
+
+# ─────────────────────────────────────────────
+# 🚨 MOCK ALERTS
+# ─────────────────────────────────────────────
+@app.get("/api/mock-alerts", tags=["alerts"])
+async def mock_alerts():
+    return generate_mock_alerts(100)
+
+# ─────────────────────────────────────────────
+# 🧠 MOCK PREDICTION
+# ─────────────────────────────────────────────
+@app.get("/api/mock-predict", tags=["ai"])
+async def mock_predict():
+    return generate_mock_prediction()
+
+# ─────────────────────────────────────────────
+# 🚀 WEBSOCKET ALERTS
+# ─────────────────────────────────────────────
+clients: list[WebSocket] = []
+
+@app.websocket("/ws/alerts")
+async def websocket_endpoint(websocket: WebSocket):
+
+    await websocket.accept()
+
+    if websocket not in clients:
+        clients.append(websocket)
+
+    print(f"🟢 Cliente conectado. Total: {len(clients)}")
+
+    try:
+        while True:
+
+            await asyncio.sleep(5)
+
+            data = generate_mock_prediction()
+
+            disconnected = []
+
+            for client in clients:
+                try:
+                    await client.send_json(data)
+
+                except Exception:
+                    disconnected.append(client)
+
+            for dc in disconnected:
+                if dc in clients:
+                    clients.remove(dc)
+
+    except WebSocketDisconnect:
+        print("🔌 Cliente desconectado")
+
+    except asyncio.CancelledError:
+        print("⚠️ WebSocket cancelado")
+
+    except Exception as e:
+        print("❌ Error WS:", e)
+
+    finally:
+
+        if websocket in clients:
+            clients.remove(websocket)
+
+        print(f"🔴 Cliente eliminado. Total: {len(clients)}")
+
+# ─────────────────────────────────────────────
+# ❤️ HEALTH
+# ─────────────────────────────────────────────
 @app.get("/api/health")
-async def health() -> dict:
+async def health():
     return {"status": "ok"}
+
+# ─────────────────────────────────────────────
+# ❌ ERROR GLOBAL
+# ─────────────────────────────────────────────
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+
+    log.error(f"Error: {exc}", exc_info=True)
+
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error"}
+    )
