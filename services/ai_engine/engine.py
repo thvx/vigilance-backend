@@ -43,8 +43,12 @@ REDIS_URL   = os.environ["REDIS_URL"]
 MODEL_PATH  = Path(os.environ.get("MODEL_PATH", "/models"))
 CONFIDENCE  = float(os.environ.get("CONFIDENCE_THRESHOLD", "0.55"))
 DEVICE      = os.environ.get("DEVICE", "cpu")
-WORKERS     = int(os.environ.get("INFERENCE_WORKERS", "4"))  # Thread pool size
-QUEUE_LIMIT = 50   # Drop frames if queue grows — prevents memory blowup
+WORKERS     = int(os.environ.get("INFERENCE_WORKERS", "2"))   # default conservador
+QUEUE_LIMIT = 20   # drop rápido: evita que se acumule trabajo atrasado
+
+# OMP_NUM_THREADS y OMP_WAIT_POLICY llegan del entorno antes del import de torch/ONNX.
+# cv2 también respeta OMP; lo forzamos explícitamente por si acaso.
+cv2.setNumThreads(int(os.environ.get("OMP_NUM_THREADS", "4")))
 
 
 class AIEngine:
@@ -77,8 +81,8 @@ class AIEngine:
             StreamKey.FRAMES,
             ConsumerGroup.AI_ENGINE,
             consumer="ai_engine_0",
-            count=20,
-            block_ms=50,
+            count=10,       # lotes más pequeños → presión más suave sobre la cola
+            block_ms=100,   # 100ms pause → cede CPU al event loop entre lecturas
         ):
             if not self._running:
                 break

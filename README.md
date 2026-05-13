@@ -218,4 +218,4 @@ Un servidor de 16 cores puede manejarlo con YOLOv8n (modelo nano).
 | supervisor | Todo lo anterior + validar/rechazar alertas       |
 | admin      | Todo lo anterior + gestionar usuarios             |
 
-Usuario por defecto: `admin` / `admin123` — **cambiar en producción**.
+Usuario por defecto: `admin` / `1234` — **cambiar en producción**.

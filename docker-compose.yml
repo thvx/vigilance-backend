@@ -1,5 +1,7 @@
 version: "3.9"
 
+# ── Reusable anchors ───────────────────────────────────────────────────────────
+
 x-restart: &restart
   restart: unless-stopped
 
@@ -10,13 +12,32 @@ x-logging: &logging
       max-size: "10m"
       max-file: "3"
 
+# Base común para todos los servicios Python propios:
+# hereda restart + logging + carga .env como fuente de verdad de secretos
+x-app-base: &app-base
+  restart: unless-stopped
+  logging:
+    driver: "json-file"
+    options:
+      max-size: "10m"
+      max-file: "3"
+  env_file: .env
+  networks:
+    - vigilance_net
+
+# ── Services ───────────────────────────────────────────────────────────────────
+
 services:
-  # ─── Infrastructure ────────────────────────────────────────────────
+
+  # ─── Infrastructure ──────────────────────────────────────────────────────────
+
   redis:
     image: redis:7-alpine
     <<: [*restart, *logging]
+    networks:
+      - vigilance_net
     ports:
-      - "6379:6379"
+      - "6379:6379"   # dev — cerrar en producción
     volumes:
       - redis_data:/data
     command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
@@ -29,17 +50,16 @@ services:
   postgres:
     image: timescale/timescaledb:latest-pg15
     <<: [*restart, *logging]
-    environment:
-      POSTGRES_DB: ${POSTGRES_DB:-vigilancia}
-      POSTGRES_USER: ${POSTGRES_USER:-vigilancia}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+    networks:
+      - vigilance_net
+    env_file: .env          # provee POSTGRES_DB / POSTGRES_USER / POSTGRES_PASSWORD
     ports:
-      - "5432:5432"
+      - "5432:5432"         # dev — cerrar en producción
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./services/api/migrations/init.sql:/docker-entrypoint-initdb.d/init.sql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-vigilancia}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -47,12 +67,14 @@ services:
   minio:
     image: minio/minio:latest
     <<: [*restart, *logging]
+    networks:
+      - vigilance_net
     environment:
-      MINIO_ROOT_USER: ${MINIO_USER:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD:-minioadmin}
+      # La imagen espera MINIO_ROOT_*, mapeamos desde .env (MINIO_USER/PASSWORD)
+      MINIO_ROOT_USER: ${MINIO_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD}
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "9001:9001"         # consola admin — dev only
     volumes:
       - minio_data:/data
     command: server /data --console-address ":9001"
@@ -62,114 +84,96 @@ services:
       timeout: 5s
       retries: 5
 
-  # ─── MediaMTX — RTSP relay ─────────────────────────────────────────
+  # ─── MediaMTX — RTSP relay ───────────────────────────────────────────────────
+
   mediamtx:
     image: bluenviron/mediamtx:latest
     <<: [*restart, *logging]
-    # NOTE: In production with real cameras on a LAN, you may need to change this to:
-    # network_mode: host
-    # For Docker development/testing, use default bridge network
+    networks:
+      - vigilance_net
     ports:
-      - "8554:8554"
-      - "8888:8888"
+      - "8554:8554"   # RTSP ingress — cámaras se conectan aquí
+      - "8888:8888"   # HLS / WebRTC — usado por el frontend
     volumes:
       - ./mediamtx/mediamtx.yml:/mediamtx.yml
 
-  # ─── Ingestion workers ─────────────────────────────────────────────
+  # ─── Ingestion workers ───────────────────────────────────────────────────────
+
   ingestion:
+    <<: *app-base
     build:
       context: .
       dockerfile: services/ingestion/Dockerfile
-    <<: [*restart, *logging]
     depends_on:
       redis:
         condition: service_healthy
       mediamtx:
         condition: service_started
-    environment:
-      REDIS_URL: redis://redis:6379
-      CAMERAS_CONFIG: /config/cameras.json
-      MOCK_FRAMES: "true"
     volumes:
       - ./data/cameras.json:/config/cameras.json:ro
-      - /tmp/frames:/tmp/frames
+      - frames_data:/tmp/frames   # volumen compartido con ai_engine
     deploy:
       resources:
         limits:
           cpus: "4"
           memory: 2G
 
-  # ─── AI Engine ─────────────────────────────────────────────────────
+  # ─── AI Engine ───────────────────────────────────────────────────────────────
+
   ai_engine:
+    <<: *app-base
     build:
       context: .
       dockerfile: services/ai_engine/Dockerfile
-    <<: [*restart, *logging]
     depends_on:
       redis:
         condition: service_healthy
-    environment:
-      REDIS_URL: redis://redis:6379
-      MODEL_PATH: /models
-      CONFIDENCE_THRESHOLD: "0.55"
-      DEVICE: ${AI_DEVICE:-cpu}   # Set to 'cuda:0' if GPU available
     volumes:
       - ./data/models:/models:ro
-      - /tmp/frames:/tmp/frames
+      - frames_data:/tmp/frames   # lee frames producidos por ingestion
     deploy:
       resources:
         limits:
-          cpus: "8"
-          memory: 4G
+          cpus: "4"       # 2 workers × OMP_NUM_THREADS=4 hilos ≈ 400% CPU real
+          memory: 2G
 
-  # ─── Alert Engine ──────────────────────────────────────────────────
+  # ─── Alert Engine ────────────────────────────────────────────────────────────
+
   alert_engine:
+    <<: *app-base
     build:
       context: .
       dockerfile: services/alert_engine/Dockerfile
-    <<: [*restart, *logging]
     depends_on:
       redis:
         condition: service_healthy
       postgres:
         condition: service_healthy
-    environment:
-      REDIS_URL: redis://redis:6379
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-vigilancia}:${POSTGRES_PASSWORD:-changeme}@postgres/${POSTGRES_DB:-vigilancia}
-      MINIO_URL: http://minio:9000
-      MINIO_USER: ${MINIO_USER:-minioadmin}
-      MINIO_PASSWORD: ${MINIO_PASSWORD:-minioadmin}
-      CLIP_DURATION_SECONDS: "10"
-      CORRELATION_WINDOW_SECONDS: "30"
 
-  # ─── API ───────────────────────────────────────────────────────────
+  # ─── API ─────────────────────────────────────────────────────────────────────
+
   api:
+    <<: *app-base
     build:
       context: .
       dockerfile: services/api/Dockerfile
-    <<: [*restart, *logging]
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-    environment:
-      REDIS_URL: redis://redis:6379
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-vigilancia}:${POSTGRES_PASSWORD:-changeme}@postgres/${POSTGRES_DB:-vigilancia}
-      MINIO_URL: http://minio:9000
-      MINIO_USER: ${MINIO_USER:-minioadmin}
-      MINIO_PASSWORD: ${MINIO_PASSWORD:-minioadmin}
-      SECRET_KEY: ${SECRET_KEY:-supersecretkey}
-      CAMERAS_CONFIG: /config/cameras.json
     volumes:
       - ./data/cameras.json:/config/cameras.json:ro
     ports:
       - "8000:8000"
 
-  # ─── Nginx ─────────────────────────────────────────────────────────
+  # ─── Nginx — ingress ─────────────────────────────────────────────────────────
+
   nginx:
     image: nginx:alpine
     <<: [*restart, *logging]
+    networks:
+      - vigilance_net
     depends_on:
       - api
     ports:
@@ -177,7 +181,17 @@ services:
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
 
+# ── Networks ───────────────────────────────────────────────────────────────────
+
+networks:
+  vigilance_net:
+    driver: bridge
+    # internal: true  # descomentar en producción para aislar la red del host
+
+# ── Volumes ────────────────────────────────────────────────────────────────────
+
 volumes:
   redis_data:
   postgres_data:
   minio_data:
+  frames_data:    # compartido entre ingestion y ai_engine (reemplaza /tmp/frames)
