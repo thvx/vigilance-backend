@@ -125,9 +125,9 @@ class AIEngine:
             self._executor, self.detector.detect, frame
         )
 
-        # Classify (CPU-light, keep in thread for consistency)
+        # Classify usando modelo Keras (pasa el frame raw)
         result = await loop.run_in_executor(
-            self._executor, self.classifier.classify, raw_detections
+            self._executor, self.classifier.classify, raw_detections, frame
         )
 
         if result is None:

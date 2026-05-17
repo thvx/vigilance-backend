@@ -66,9 +66,6 @@ services:
   mediamtx:
     image: bluenviron/mediamtx:latest
     <<: [*restart, *logging]
-    # NOTE: In production with real cameras on a LAN, you may need to change this to:
-    # network_mode: host
-    # For Docker development/testing, use default bridge network
     ports:
       - "8554:8554"
       - "8888:8888"
@@ -112,7 +109,7 @@ services:
       REDIS_URL: redis://redis:6379
       MODEL_PATH: /models
       CONFIDENCE_THRESHOLD: "0.55"
-      DEVICE: ${AI_DEVICE:-cpu}   # Set to 'cuda:0' if GPU available
+      DEVICE: ${AI_DEVICE:-cpu}
     volumes:
       - ./data/models:/models:ro
       - /tmp/frames:/tmp/frames
@@ -141,6 +138,8 @@ services:
       MINIO_PASSWORD: ${MINIO_PASSWORD:-minioadmin}
       CLIP_DURATION_SECONDS: "10"
       CORRELATION_WINDOW_SECONDS: "30"
+    volumes:
+      - ./data/cameras.json:/config/cameras.json:ro
 
   # ─── API ───────────────────────────────────────────────────────────
   api:

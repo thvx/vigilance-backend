@@ -109,10 +109,10 @@ class AlertEngine:
                 severity=event.severity,
                 confidence=event.confidence,
                 timestamp=event.timestamp,
-                clip_url=None,           # Clip generated asynchronously
+                clip_url=None,
                 thumbnail_url=thumbnail_url,
                 pa_triggered=self.pa.should_trigger(
-                    AlertEvent(  # Temp object for decision
+                    AlertEvent(
                         alert_id=alert_id, camera_id=event.camera_id,
                         camera_name="", location=camera.get("location", ""),
                         crime_type=event.crime_type, severity=event.severity,
@@ -133,7 +133,6 @@ class AlertEngine:
             if alert.pa_triggered:
                 msg = self.pa.build_message(alert)
                 log.info("[PA] %s", msg)
-                # TODO: Send msg to PA system via HTTP/SIP
 
             log.info(
                 "[%s] Alert %s — %s (%s) conf=%.0f%%",
@@ -197,7 +196,7 @@ class AlertEngine:
                 "crime_type":      alert.crime_type.value,
                 "severity":        alert.severity.value,
                 "confidence":      alert.confidence,
-                "timestamp":       alert.timestamp,
+                "timestamp":       datetime.fromisoformat(alert.timestamp) if isinstance(alert.timestamp, str) else alert.timestamp,
                 "thumbnail_url":   alert.thumbnail_url,
                 "pa_triggered":    alert.pa_triggered,
                 "related_cameras": json.dumps(alert.related_cameras),
