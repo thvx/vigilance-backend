@@ -86,7 +86,9 @@ services:
     environment:
       REDIS_URL: redis://redis:6379
       CAMERAS_CONFIG: /config/cameras.json
-      MOCK_FRAMES: "true"
+      MOCK_FRAMES: "false"
+      HIK_USER: "admin"
+      HIK_PASSWORD: "Esecu2024"
     volumes:
       - ./data/cameras.json:/config/cameras.json:ro
       - /tmp/frames:/tmp/frames

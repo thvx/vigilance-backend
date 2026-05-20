@@ -1,16 +1,10 @@
 """
 services/ingestion/camera_worker.py
 ────────────────────────────────────
-One worker per camera.  Pulls frames from MediaMTX via RTSP,
-writes JPEG to shared /tmp/frames/, publishes FrameEvent to Redis.
-
-Falls back to mock frame generation if real RTSP stream is unavailable.
-
-Design goals:
-  • Zero-copy: frames go to disk, only the path travels through Redis.
-  • Non-blocking: OpenCV VideoCapture runs in its own thread pool slot.
-  • Self-healing: reconnects automatically on stream loss.
-  • Mock fallback: Generates test patterns if cameras unavailable.
+One worker per camera. Supports:
+  - Hikvision ISAPI snapshot (for real NVR cameras)
+  - RTSP via OpenCV (for standard IP cameras)
+  - Mock frame generation (fallback)
 """
 from __future__ import annotations
 
@@ -36,41 +30,65 @@ from shared.schemas import (
 
 log = logging.getLogger(__name__)
 
-FRAMES_DIR = Path(os.getenv("FRAMES_DIR", "/tmp/frames"))
-TARGET_FPS = int(os.getenv("TARGET_FPS", "5"))           # Process 5 FPS — sufficient for detection
-FRAME_INTERVAL = 1.0 / TARGET_FPS
-RECONNECT_DELAY = 5.0                                     # Seconds between reconnect attempts
-JPEG_QUALITY = 85
+FRAMES_DIR      = Path(os.getenv("FRAMES_DIR", "/tmp/frames"))
+TARGET_FPS      = int(os.getenv("TARGET_FPS", "5"))
+FRAME_INTERVAL  = 1.0 / TARGET_FPS
+RECONNECT_DELAY = 5.0
+JPEG_QUALITY    = 85
+
+HIK_USER     = os.getenv("HIK_USER", "admin")
+HIK_PASSWORD = os.getenv("HIK_PASSWORD", "Esecu2024")
+
+
+class ISAPICapture:
+    def __init__(self, ip: str, channel: int, user: str, password: str) -> None:
+        self.url      = f"http://{ip}/ISAPI/Streaming/channels/{channel}01/picture"
+        self.user     = user
+        self.password = password
+
+    def get_frame(self) -> np.ndarray | None:
+        try:
+            import requests
+            from requests.auth import HTTPDigestAuth
+            resp = requests.get(
+                self.url,
+                auth=HTTPDigestAuth(self.user, self.password),
+                timeout=3,
+            )
+            if resp.status_code != 200:
+                return None
+            data  = np.frombuffer(resp.content, dtype=np.uint8)
+            frame = cv2.imdecode(data, cv2.IMREAD_COLOR)
+            return frame
+        except Exception as exc:
+            log.debug("ISAPI snapshot error: %s", exc)
+            return None
 
 
 class CameraWorker:
-    """
-    Pulls one RTSP stream, samples frames at TARGET_FPS,
-    and publishes FrameEvent messages to Redis Streams.
-    
-    Falls back to mock frames if real stream unavailable.
-    """
-
     def __init__(self, camera: dict, redis: RedisStreams) -> None:
-        self.camera   = camera
-        self.redis    = redis
-        self.cam_id   = camera["id"]
-        self.rtsp_url = camera["rtsp_url"]
+        self.camera    = camera
+        self.redis     = redis
+        self.cam_id    = camera["id"]
+        self.rtsp_url  = camera["rtsp_url"]
+        self.model     = camera.get("model", "").lower()
         self.frame_dir = FRAMES_DIR / self.cam_id
         self.frame_dir.mkdir(parents=True, exist_ok=True)
 
+        self._isapi: ISAPICapture | None = None
+        if self.model == "hikvision":
+            channel      = camera.get("isapi_channel", 1)
+            ip           = camera.get("ip", "")
+            self._isapi  = ISAPICapture(ip, channel, HIK_USER, HIK_PASSWORD)
+
         self._cap: cv2.VideoCapture | None = None
         self._mock_gen: MockFrameGenerator | None = None
-        # Enable mock mode if MOCK_FRAMES env var is set, or start trying real RTSP
         self._use_mock = os.environ.get("MOCK_FRAMES", "").lower() == "true"
-        self._status = CameraStatus.OFFLINE
-        self._fps_samples: list[float] = []
+        self._status   = CameraStatus.OFFLINE
         self._connection_attempts = 0
 
-    # ── Public ────────────────────────────────────────────────────
     async def run(self) -> None:
-        """Entry point — runs forever, reconnects on failure."""
-        log.info("[%s] Worker started → %s", self.cam_id, self.rtsp_url)
+        log.info("[%s] Worker started (model=%s)", self.cam_id, self.model)
         while True:
             try:
                 await self._connect()
@@ -80,48 +98,51 @@ class CameraWorker:
             except Exception as exc:
                 log.warning("[%s] Stream error: %s", self.cam_id, exc)
                 await self._set_status(CameraStatus.WARNING, reason=str(exc))
-                # Fallback to mock if real stream keeps failing
-                if not self._use_mock:
+                if not self._use_mock and self.model != "hikvision":
                     self._connection_attempts += 1
                     if self._connection_attempts >= 3:
-                        log.info("[%s] Switching to mock frame generation", self.cam_id)
+                        log.info("[%s] Switching to mock", self.cam_id)
                         self._use_mock = True
                         self._mock_gen = MockFrameGenerator(self.cam_id)
             finally:
                 self._release()
             await asyncio.sleep(RECONNECT_DELAY if not self._use_mock else 0.5)
 
-    # ── Private ───────────────────────────────────────────────────
     async def _connect(self) -> None:
+        if self.model == "hikvision":
+            loop  = asyncio.get_event_loop()
+            frame = await loop.run_in_executor(None, self._isapi.get_frame)
+            if frame is None:
+                raise RuntimeError(f"ISAPI not reachable: {self._isapi.url}")
+            await self._set_status(CameraStatus.ONLINE, reason="ISAPI connected")
+            log.info("[%s] ISAPI connected → %s", self.cam_id, self._isapi.url)
+            return
+
         if self._use_mock:
-            # Create mock frame generator if not already created
             if self._mock_gen is None:
                 self._mock_gen = MockFrameGenerator(self.cam_id)
             await self._set_status(CameraStatus.ONLINE, reason="(mock frames)")
-            log.info("[%s] Mock frame generation enabled", self.cam_id)
             return
-        
-        loop = asyncio.get_event_loop()
+
+        loop      = asyncio.get_event_loop()
         self._cap = await loop.run_in_executor(None, self._open_capture)
         if not self._cap.isOpened():
             raise RuntimeError(f"Cannot open stream: {self.rtsp_url}")
         await self._set_status(CameraStatus.ONLINE)
-        log.info("[%s] Stream connected", self.cam_id)
+        log.info("[%s] RTSP connected", self.cam_id)
 
     def _open_capture(self) -> cv2.VideoCapture:
         cap = cv2.VideoCapture(self.rtsp_url, cv2.CAP_FFMPEG)
-        # Low-latency buffer settings
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"H264"))
         return cap
 
     async def _capture_loop(self) -> None:
         loop = asyncio.get_event_loop()
-        last_frame_time = 0.0
+        last_frame_time    = 0.0
         consecutive_failures = 0
 
         while True:
-            now = time.monotonic()
+            now     = time.monotonic()
             elapsed = now - last_frame_time
 
             if elapsed < FRAME_INTERVAL:
@@ -129,13 +150,13 @@ class CameraWorker:
                 continue
 
             t_start = time.monotonic()
-            
-            # Get frame from real stream or mock generator
-            if self._use_mock:
-                frame = await loop.run_in_executor(
-                    None, self._mock_gen.generate_frame
-                )
-                ret = True
+
+            if self.model == "hikvision":
+                frame = await loop.run_in_executor(None, self._isapi.get_frame)
+                ret   = frame is not None
+            elif self._use_mock:
+                frame = await loop.run_in_executor(None, self._mock_gen.generate_frame)
+                ret   = True
             else:
                 ret, frame = await loop.run_in_executor(None, self._cap.read)
 
@@ -147,30 +168,23 @@ class CameraWorker:
                 continue
 
             consecutive_failures = 0
-            last_frame_time = time.monotonic()
-            latency_ms = (last_frame_time - t_start) * 1000
+            last_frame_time      = time.monotonic()
+            latency_ms           = (last_frame_time - t_start) * 1000
 
-            # Write frame to shared memory (disk)
-            timestamp = datetime.now(timezone.utc).isoformat()
+            timestamp  = datetime.now(timezone.utc).isoformat()
             frame_path = await loop.run_in_executor(
                 None, self._save_frame, frame, timestamp
             )
 
-            # Publish event
             event = FrameEvent(
                 camera_id=self.cam_id,
                 frame_path=str(frame_path),
                 timestamp=timestamp,
             )
             await self.redis.publish(StreamKey.FRAMES, event)
-
-            # Metrics
-            fps = 1.0 / max(elapsed, 0.001)
-            await self._publish_metric(fps, latency_ms)
+            await self._publish_metric(1.0 / max(elapsed, 0.001), latency_ms)
 
     def _save_frame(self, frame: np.ndarray, timestamp: str) -> Path:
-        """Write JPEG to /tmp/frames/<cam_id>/latest.jpg (overwrite)."""
-        # Keep only the latest frame per camera to save disk space
         path = self.frame_dir / "latest.jpg"
         cv2.imwrite(str(path), frame, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
         return path
@@ -196,7 +210,6 @@ class CameraWorker:
             reason=reason,
         )
         await self.redis.publish(StreamKey.CAMERA_STATE, event)
-        # Also publish to pub/sub channel for immediate WebSocket fan-out
         await self.redis.publish_channel("channel:camera_state", event)
         log.info("[%s] Status → %s", self.cam_id, status.value)
 
@@ -204,6 +217,4 @@ class CameraWorker:
         if self._cap:
             self._cap.release()
             self._cap = None
-        # Mock generator doesn't need cleanup, but clear reference
-        if self._mock_gen:
-            self._mock_gen = None
+        self._mock_gen = None
