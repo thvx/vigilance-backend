@@ -12,8 +12,7 @@ x-logging: &logging
       max-size: "10m"
       max-file: "3"
 
-# Base común para todos los servicios Python propios:
-# hereda restart + logging + carga .env como fuente de verdad de secretos
+# Base común para todos los servicios Python propios
 x-app-base: &app-base
   restart: unless-stopped
   logging:
@@ -52,9 +51,9 @@ services:
     <<: [*restart, *logging]
     networks:
       - vigilance_net
-    env_file: .env          # provee POSTGRES_DB / POSTGRES_USER / POSTGRES_PASSWORD
+    env_file: .env
     ports:
-      - "5432:5432"         # dev — cerrar en producción
+      - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./services/api/migrations/init.sql:/docker-entrypoint-initdb.d/init.sql
@@ -70,11 +69,10 @@ services:
     networks:
       - vigilance_net
     environment:
-      # La imagen espera MINIO_ROOT_*, mapeamos desde .env (MINIO_USER/PASSWORD)
       MINIO_ROOT_USER: ${MINIO_USER}
       MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD}
     ports:
-      - "9001:9001"         # consola admin — dev only
+      - "9001:9001"
     volumes:
       - minio_data:/data
     command: server /data --console-address ":9001"
@@ -92,15 +90,35 @@ services:
     networks:
       - vigilance_net
     ports:
-      - "8554:8554"   # RTSP ingress — cámaras se conectan aquí
-      - "8888:8888"   # HLS / WebRTC — usado por el frontend
+      - "8554:8554"
+      - "8888:8888"
     volumes:
       - ./mediamtx/mediamtx.yml:/mediamtx.yml
 
-  # ─── Ingestion workers ───────────────────────────────────────────────────────
+  # ─── AI Engine — VideoMAE HTTP service ───────────────────────────────────────
+  # Flujo de cámaras desactivado temporalmente. El AI engine ahora expone
+  # endpoints HTTP para clasificación bajo demanda (webcam / archivo).
+
+  ai_engine:
+    <<: *app-base
+    build:
+      context: .
+      dockerfile: services/ai_engine/Dockerfile
+    volumes:
+      - hf_cache:/root/.cache/huggingface   # persiste modelo ~1.2 GB entre reinicios
+    ports:
+      - "8001:8001"   # dev — acceso directo al servicio AI
+    deploy:
+      resources:
+        limits:
+          cpus: "4"
+          memory: 4G   # VideoMAE Large necesita ~1.4 GB RAM + overhead
+
+  # ─── Ingestion workers — desactivados (profile: cameras) ─────────────────────
 
   ingestion:
     <<: *app-base
+    profiles: ["cameras"]
     build:
       context: .
       dockerfile: services/ingestion/Dockerfile
@@ -111,36 +129,18 @@ services:
         condition: service_started
     volumes:
       - ./data/cameras.json:/config/cameras.json:ro
-      - frames_data:/tmp/frames   # volumen compartido con ai_engine
+      - frames_data:/tmp/frames
     deploy:
       resources:
         limits:
           cpus: "4"
           memory: 2G
 
-  # ─── AI Engine ───────────────────────────────────────────────────────────────
-
-  ai_engine:
-    <<: *app-base
-    build:
-      context: .
-      dockerfile: services/ai_engine/Dockerfile
-    depends_on:
-      redis:
-        condition: service_healthy
-    volumes:
-      - ./data/models:/models:ro
-      - frames_data:/tmp/frames   # lee frames producidos por ingestion
-    deploy:
-      resources:
-        limits:
-          cpus: "4"       # 2 workers × OMP_NUM_THREADS=4 hilos ≈ 400% CPU real
-          memory: 2G
-
-  # ─── Alert Engine ────────────────────────────────────────────────────────────
+  # ─── Alert Engine — desactivado (profile: cameras) ───────────────────────────
 
   alert_engine:
     <<: *app-base
+    profiles: ["cameras"]
     build:
       context: .
       dockerfile: services/alert_engine/Dockerfile
@@ -176,6 +176,7 @@ services:
       - vigilance_net
     depends_on:
       - api
+      - ai_engine
     ports:
       - "80:80"
     volumes:
@@ -186,7 +187,6 @@ services:
 networks:
   vigilance_net:
     driver: bridge
-    # internal: true  # descomentar en producción para aislar la red del host
 
 # ── Volumes ────────────────────────────────────────────────────────────────────
 
@@ -194,4 +194,5 @@ volumes:
   redis_data:
   postgres_data:
   minio_data:
-  frames_data:    # compartido entre ingestion y ai_engine (reemplaza /tmp/frames)
+  frames_data:
+  hf_cache:   # caché de modelos HuggingFace (VideoMAE ~1.2 GB)
