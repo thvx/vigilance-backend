@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Body, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response as FastAPIResponse
 
 # ─────────────────────────────────────────────
 # 📦 MOCK DATA
@@ -40,6 +40,21 @@ logging.basicConfig(
 log = logging.getLogger("api")
 
 # ─────────────────────────────────────────────
+# 📸 MAPEO CAM IDs → NVR Hikvision real
+# CAM-001..CAM-005 → canales 1..5 del NVR
+# ─────────────────────────────────────────────
+CAM_ID_MAP = {
+    "CAM-001": {"ip": "192.168.18.162", "channel": 1},
+    "CAM-002": {"ip": "192.168.18.162", "channel": 2},
+    "CAM-003": {"ip": "192.168.18.162", "channel": 3},
+    "CAM-004": {"ip": "192.168.18.162", "channel": 4},
+    "CAM-005": {"ip": "192.168.18.162", "channel": 5},
+}
+
+HIK_USER = "admin"
+HIK_PASS = "Esecu2024"
+
+# ─────────────────────────────────────────────
 # 🚀 LIFESPAN
 # ─────────────────────────────────────────────
 @asynccontextmanager
@@ -49,7 +64,7 @@ async def lifespan(app: FastAPI):
     log.info("🛑 API detenida")
 
 # ─────────────────────────────────────────────
-# ⚡ CREAR APP (PRIMERO)
+# ⚡ CREAR APP
 # ─────────────────────────────────────────────
 app = FastAPI(
     title="Sistema de Vigilancia Municipal",
@@ -78,7 +93,7 @@ if USE_MIDDLEWARE:
     app.add_middleware(RequestLoggingMiddleware)
 
 # ─────────────────────────────────────────────
-# 📦 ROUTERS (DESPUÉS DE CREAR APP)
+# 📦 ROUTERS
 # ─────────────────────────────────────────────
 try:
     from routers import records
@@ -111,6 +126,38 @@ async def login(data: dict = Body(...)):
 @app.get("/api/cameras", tags=["cameras"])
 async def get_cameras():
     return generate_mock_cameras()
+
+# ─────────────────────────────────────────────
+# 📸 CAMERA SNAPSHOT (proxy ISAPI Hikvision)
+# ─────────────────────────────────────────────
+@app.get("/api/cameras/{camera_id}/snapshot", tags=["cameras"])
+async def camera_snapshot(camera_id: str):
+    cam = CAM_ID_MAP.get(camera_id)
+    if not cam:
+        return FastAPIResponse(status_code=404)
+    try:
+        import requests
+        from requests.auth import HTTPDigestAuth
+        url = (
+            f"http://{cam['ip']}/ISAPI/Streaming"
+            f"/channels/{cam['channel']}01/picture"
+        )
+        resp = requests.get(
+            url,
+            auth=HTTPDigestAuth(HIK_USER, HIK_PASS),
+            timeout=3,
+        )
+        if resp.status_code == 200:
+            return FastAPIResponse(
+                content=resp.content,
+                media_type="image/jpeg",
+                headers={"Cache-Control": "no-store"},
+            )
+        log.warning("ISAPI returned %d for %s", resp.status_code, camera_id)
+        return FastAPIResponse(status_code=502)
+    except Exception as e:
+        log.error("Snapshot error [%s]: %s", camera_id, e)
+        return FastAPIResponse(status_code=500)
 
 # ─────────────────────────────────────────────
 # 🚨 MOCK ALERTS

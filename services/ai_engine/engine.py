@@ -1,37 +1,27 @@
 """
-services/ai_engine/engine.py  (entry point: python -m engine)
-──────────────────────────────
-Consumes FrameEvent from Redis Streams, runs detection + classification,
-publishes DetectionEvent back to Redis.
+AI Engine — VideoMAE HTTP + WebSocket service.
 
-Performance strategy:
-  • asyncio event loop handles I/O (Redis, disk reads).
-  • Inference runs in a ThreadPoolExecutor (OpenCV/PyTorch release GIL).
-  • Frames are skipped if the inference queue is full (backpressure).
+Endpoints:
+  WS   /api/ai/ws/classify   → stream frames at up to 30 FPS, receive results in real-time
+  POST /api/ai/classify/file → upload MP4/AVI/MOV for classification
+  GET  /api/ai/health        → liveness probe
 """
 from __future__ import annotations
 
 import asyncio
 import logging
 import os
-import signal
+import tempfile
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
-from pathlib import Path
+from typing import Optional
 
 import cv2
 import numpy as np
+from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 
-from classifier import CrimeClassifier
-from detector import ObjectDetector
-from shared.redis_client import RedisStreams
-from shared.schemas import (
-    ConsumerGroup,
-    Detection,
-    DetectionEvent,
-    FrameEvent,
-    StreamKey,
-)
+from config import BUFFER_SIZE, CAPTURE_INTERVAL_SEC, MODEL_NAME
+from videomae_classifier import VideoMAEClassifier
 
 logging.basicConfig(
     level=logging.INFO,
@@ -39,141 +29,162 @@ logging.basicConfig(
 )
 log = logging.getLogger("ai_engine")
 
-REDIS_URL   = os.environ["REDIS_URL"]
-MODEL_PATH  = Path(os.environ.get("MODEL_PATH", "/models"))
-CONFIDENCE  = float(os.environ.get("CONFIDENCE_THRESHOLD", "0.55"))
-DEVICE      = os.environ.get("DEVICE", "cpu")
-WORKERS     = int(os.environ.get("INFERENCE_WORKERS", "4"))  # Thread pool size
-QUEUE_LIMIT = 50   # Drop frames if queue grows — prevents memory blowup
+app = FastAPI(
+    title="AI Engine — VideoMAE Crime Detection",
+    version="2.0.0",
+    docs_url="/api/ai/docs",
+    redoc_url="/api/ai/redoc",
+)
+
+_classifier: Optional[VideoMAEClassifier] = None
+_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="infer")
+
+ALLOWED_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
 
 
-class AIEngine:
-    def __init__(self) -> None:
-        self.redis      = RedisStreams(REDIS_URL)
-        self.detector   = ObjectDetector(MODEL_PATH, DEVICE, CONFIDENCE)
-        self.classifier = CrimeClassifier()
-        self._executor  = ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="infer")
-        self._queue: asyncio.Queue = asyncio.Queue(maxsize=QUEUE_LIMIT)
-        self._running   = True
+def get_classifier() -> VideoMAEClassifier:
+    global _classifier
+    if _classifier is None:
+        _classifier = VideoMAEClassifier()
+    return _classifier
 
-    async def start(self) -> None:
-        await self.redis.connect()
-        log.info("AI Engine ready — device=%s workers=%d", DEVICE, WORKERS)
 
-        # Run consumer and inference workers concurrently
-        await asyncio.gather(
-            self._consume_frames(),
-            *[self._inference_worker(i) for i in range(WORKERS)],
-        )
+@app.on_event("startup")
+async def startup() -> None:
+    log.info("Pre-loading VideoMAE model…")
+    loop = asyncio.get_event_loop()
+    await loop.run_in_executor(_executor, get_classifier)
+    log.info("AI Engine ready at port 8001 — WebSocket + HTTP")
 
-    async def stop(self) -> None:
-        self._running = False
-        self._executor.shutdown(wait=False)
-        await self.redis.close()
 
-    # ── Frame consumer ────────────────────────────────────────────
-    async def _consume_frames(self) -> None:
-        async for msg_id, fields in self.redis.consume(
-            StreamKey.FRAMES,
-            ConsumerGroup.AI_ENGINE,
-            consumer="ai_engine_0",
-            count=20,
-            block_ms=50,
-        ):
-            if not self._running:
-                break
-            try:
-                self._queue.put_nowait(fields)
-            except asyncio.QueueFull:
-                # Backpressure: drop oldest frame
-                try:
-                    self._queue.get_nowait()
-                    self._queue.put_nowait(fields)
-                except asyncio.QueueEmpty:
-                    pass
+@app.get("/api/ai/health")
+async def health() -> dict:
+    return {"status": "ok", "model": MODEL_NAME, "buffer_size": BUFFER_SIZE}
 
-    # ── Inference workers ─────────────────────────────────────────
-    async def _inference_worker(self, worker_id: int) -> None:
+
+@app.websocket("/api/ai/ws/classify")
+async def ws_classify(websocket: WebSocket) -> None:
+    await websocket.accept()
+    log.info("WS client connected")
+
+    buf: deque[np.ndarray] = deque(maxlen=BUFFER_SIZE)
+    clf = get_classifier()
+    _inferring = False
+    _frames_received = 0
+
+    async def _infer_and_send() -> None:
+        nonlocal _inferring
+        frames_snapshot = list(buf)
         loop = asyncio.get_event_loop()
-        log.info("Inference worker %d started", worker_id)
-        while self._running:
-            try:
-                fields = await asyncio.wait_for(self._queue.get(), timeout=1.0)
-            except asyncio.TimeoutError:
+        try:
+            result = await loop.run_in_executor(
+                _executor, clf.classify_frames, frames_snapshot
+            )
+            result["status"] = "ready"
+            result["frames_received"] = _frames_received
+            await websocket.send_json(result)
+        except Exception as exc:
+            log.error("WS inference error: %s", exc)
+        finally:
+            _inferring = False
+
+    try:
+        async for raw in websocket.iter_bytes():
+            _frames_received += 1
+
+            nparr = np.frombuffer(raw, np.uint8)
+            frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+            if frame is None:
                 continue
 
-            try:
-                await self._process_frame(loop, fields)
-            except Exception as exc:
-                log.error("Inference error: %s", exc, exc_info=True)
-            finally:
-                self._queue.task_done()
+            buf.append(frame)
+            n = len(buf)
 
-    async def _process_frame(self, loop: asyncio.AbstractEventLoop, fields: dict) -> None:
-        frame_path  = fields["frame_path"]
-        camera_id   = fields["camera_id"]
-        timestamp   = fields["timestamp"]
-        frame_id    = fields["frame_id"]
+            if n < BUFFER_SIZE:
+                await websocket.send_json({
+                    "status": "buffering",
+                    "frames_collected": n,
+                    "frames_needed": BUFFER_SIZE,
+                    "frames_received": _frames_received,
+                })
+            elif not _inferring:
+                _inferring = True
+                asyncio.create_task(_infer_and_send())
 
-        # Load frame in thread (I/O + decode)
-        frame = await loop.run_in_executor(self._executor, cv2.imread, frame_path)
-        if frame is None:
-            return
+    except WebSocketDisconnect:
+        log.info("WS client disconnected after %d frames", _frames_received)
+    except Exception as exc:
+        log.error("WS session error: %s", exc)
 
-        # Run detection in thread (releases GIL)
-        raw_detections = await loop.run_in_executor(
-            self._executor, self.detector.detect, frame
+
+@app.post("/api/ai/classify/file")
+async def classify_file(file: UploadFile = File(...)) -> dict:
+    filename = file.filename or ""
+    suffix = os.path.splitext(filename)[1].lower()
+    if suffix not in ALLOWED_EXTENSIONS:
+        raise HTTPException(
+            400,
+            f"Formato no soportado. Usa: {', '.join(ALLOWED_EXTENSIONS)}",
         )
 
-        # Classify usando modelo Keras (pasa el frame raw)
-        result = await loop.run_in_executor(
-            self._executor, self.classifier.classify, raw_detections, frame
-        )
+    content = await file.read()
+    if not content:
+        raise HTTPException(400, "El archivo está vacío.")
 
-        if result is None:
-            return  # No crime detected — discard frame
+    loop = asyncio.get_event_loop()
+    result = await loop.run_in_executor(_executor, _process_video, content, suffix)
 
-        detections = [
-            Detection(
-                class_name=d["class_name"],
-                confidence=d["confidence"],
-                bbox=d["bbox"],
-            )
-            for d in raw_detections
-        ]
-
-        event = DetectionEvent(
-            camera_id=camera_id,
-            frame_id=frame_id,
-            frame_path=frame_path,
-            timestamp=timestamp,
-            crime_type=result.crime_type,
-            confidence=result.confidence,
-            detections=detections,
-        )
-
-        await self.redis.publish(StreamKey.DETECTIONS, event)
-        # Also fan-out to pub/sub for immediate WebSocket delivery
-        await self.redis.publish_channel("channel:detections", event)
-        log.info(
-            "[%s] %s (%.0f%%) — rule: %s",
-            camera_id, result.crime_type.value,
-            result.confidence * 100, result.matched_rule,
-        )
+    if "error" in result:
+        raise HTTPException(422, result["error"])
+    return result
 
 
-async def main() -> None:
-    engine = AIEngine()
-    loop = asyncio.get_running_loop()
+def _process_video(content: bytes, suffix: str) -> dict:
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+        tmp.write(content)
+        tmp_path = tmp.name
 
-    def _shutdown(*_: object) -> None:
-        asyncio.create_task(engine.stop())
+    try:
+        frames = _extract_frames(tmp_path)
+        if not frames:
+            return {"error": "No se pudieron extraer frames del video."}
+        if len(frames) < BUFFER_SIZE:
+            return {
+                "error": (
+                    f"Video muy corto. Se extrajeron {len(frames)} frames "
+                    f"pero se necesitan {BUFFER_SIZE}."
+                )
+            }
+        clf = get_classifier()
+        result = clf.classify_frames(frames)
+        result["status"] = "ready"
+        return result
+    finally:
+        os.unlink(tmp_path)
 
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, _shutdown)
 
-    await engine.start()
+def _extract_frames(video_path: str) -> list[np.ndarray]:
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        return []
 
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-if __name__ == "__main__":
-    asyncio.run(main())
+    step = max(1, int(fps * CAPTURE_INTERVAL_SEC))
+
+    if total_frames > 0 and (total_frames // step) < BUFFER_SIZE:
+        step = max(1, total_frames // BUFFER_SIZE)
+
+    frames: list[np.ndarray] = []
+    idx = 0
+    while len(frames) < BUFFER_SIZE:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ret, frame = cap.read()
+        if not ret:
+            break
+        frames.append(frame)
+        idx += step
+
+    cap.release()
+    return frames

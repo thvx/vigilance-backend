@@ -77,6 +77,8 @@ services:
     build:
       context: .
       dockerfile: services/ingestion/Dockerfile
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     <<: [*restart, *logging]
     depends_on:
       redis:
@@ -89,6 +91,7 @@ services:
       MOCK_FRAMES: "false"
       HIK_USER: "admin"
       HIK_PASSWORD: "Esecu2024"
+      HIKVISION_NVR_IP: "192.168.18.162"
     volumes:
       - ./data/cameras.json:/config/cameras.json:ro
       - /tmp/frames:/tmp/frames
@@ -103,22 +106,30 @@ services:
     build:
       context: .
       dockerfile: services/ai_engine/Dockerfile
-    <<: [*restart, *logging]
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     depends_on:
       redis:
         condition: service_healthy
     environment:
       REDIS_URL: redis://redis:6379
-      MODEL_PATH: /models
-      CONFIDENCE_THRESHOLD: "0.55"
-      DEVICE: ${AI_DEVICE:-cpu}
+      MODEL_NAME: "OPear/videomae-large-finetuned-UCF-Crime"
+      DEVICE: "cpu"
+      BUFFER_SIZE: "16"
+      CONFIDENCE_CRITICAL: "0.80"
+      CONFIDENCE_SUSPICIOUS: "0.50"
     volumes:
-      - ./data/models:/models:ro
-      - /tmp/frames:/tmp/frames
+      - hf_cache:/root/.cache/huggingface
+    ports:
+      - "8001:8001"
     deploy:
       resources:
         limits:
-          cpus: "8"
+          cpus: "4"
           memory: 4G
 
   # ─── Alert Engine ──────────────────────────────────────────────────
@@ -182,3 +193,4 @@ volumes:
   redis_data:
   postgres_data:
   minio_data:
+  hf_cache:
