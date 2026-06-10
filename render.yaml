@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: vigilance-backend
+    runtime: python
+    pythonVersion: 3.11
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn main:app --workers 2 --worker-class uvicorn.workers.UvicornWorker --bind 0.0.0.0:8000 --timeout 120
+    envVars:
+      - key: DATABASE_URL
+        scope: build,runtime
+        value: ${DATABASE_URL}
+      - key: REDIS_URL
+        scope: build,runtime
+        value: ${REDIS_URL}
+      - key: SECRET_KEY
+        scope: build,runtime
+        value: ${SECRET_KEY}
+      - key: LOCAL_SERVER_TOKENS
+        scope: build,runtime
+        value: ${LOCAL_SERVER_TOKENS}
+      - key: CORS_ORIGINS
+        scope: build,runtime
+        value: '["https://vigilance-frontend.vercel.app", "http://localhost:3000"]'
+      - key: PORT
+        value: "8000"
+      - key: LOG_LEVEL
+        value: "INFO"
+      - key: ALGORITHM
+        value: "HS256"
+      - key: ACCESS_TOKEN_EXPIRE_MINUTES
+        value: "30"
+      - key: AI_ENGINE_ENABLED
+        value: "false"

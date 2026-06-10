@@ -1,77 +1,43 @@
 version: "3.9"
 
-# ── Reusable anchors ───────────────────────────────────────────────────────────
-
-x-restart: &restart
-  restart: unless-stopped
-
-x-logging: &logging
-  logging:
-    driver: "json-file"
-    options:
-      max-size: "10m"
-      max-file: "3"
-
-# Base común para todos los servicios Python propios
-x-app-base: &app-base
-  restart: unless-stopped
-  logging:
-    driver: "json-file"
-    options:
-      max-size: "10m"
-      max-file: "3"
-  env_file: .env
-  networks:
-    - vigilance_net
-
-# ── Services ───────────────────────────────────────────────────────────────────
-
 services:
+  # ─── PostgreSQL ──────────────────────────────────────────────
+  db:
+    image: timescale/timescaledb:latest-pg15
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      POSTGRES_DB: ${POSTGRES_DB:-vigilance}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
 
-  # ─── Infrastructure ──────────────────────────────────────────────────────────
-
+  # ─── Redis ───────────────────────────────────────────────────
   redis:
     image: redis:7-alpine
-    <<: [*restart, *logging]
-    networks:
-      - vigilance_net
     ports:
-      - "6379:6379"   # dev — cerrar en producción
-    volumes:
-      - redis_data:/data
-    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
+      - "6379:6379"
+    command: redis-server --maxmemory 512mb --maxmemory-policy allkeys-lru
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 5
 
-  postgres:
-    image: timescale/timescaledb:latest-pg15
-    <<: [*restart, *logging]
-    networks:
-      - vigilance_net
-    env_file: .env
-    ports:
-      - "5432:5432"
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-      - ./services/api/migrations/init.sql:/docker-entrypoint-initdb.d/init.sql
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
+  # ─── MinIO (S3 Compatible) ──────────────────────────────────
   minio:
     image: minio/minio:latest
-    <<: [*restart, *logging]
-    networks:
-      - vigilance_net
     environment:
-      MINIO_ROOT_USER: ${MINIO_USER}
-      MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD}
+      MINIO_ROOT_USER: ${MINIO_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD:-minioadmin123}
     ports:
+      - "9000:9000"
       - "9001:9001"
     volumes:
       - minio_data:/data
@@ -82,117 +48,32 @@ services:
       timeout: 5s
       retries: 5
 
-  # ─── MediaMTX — RTSP relay ───────────────────────────────────────────────────
-
-  mediamtx:
-    image: bluenviron/mediamtx:latest
-    <<: [*restart, *logging]
-    networks:
-      - vigilance_net
-    ports:
-      - "8554:8554"
-      - "8888:8888"
-    volumes:
-      - ./mediamtx/mediamtx.yml:/mediamtx.yml
-
-  # ─── AI Engine — VideoMAE HTTP service ───────────────────────────────────────
-  # Flujo de cámaras desactivado temporalmente. El AI engine ahora expone
-  # endpoints HTTP para clasificación bajo demanda (webcam / archivo).
-
-  ai_engine:
-    <<: *app-base
+  # ─── Backend API ─────────────────────────────────────────────
+  backend:
     build:
       context: .
-      dockerfile: services/ai_engine/Dockerfile
-    volumes:
-      - hf_cache:/root/.cache/huggingface   # persiste modelo ~1.2 GB entre reinicios
-    ports:
-      - "8001:8001"   # dev — acceso directo al servicio AI
-    deploy:
-      resources:
-        limits:
-          cpus: "4"
-          memory: 4G   # VideoMAE Large necesita ~1.4 GB RAM + overhead
-
-  # ─── Ingestion workers — desactivados (profile: cameras) ─────────────────────
-
-  ingestion:
-    <<: *app-base
-    profiles: ["cameras"]
-    build:
-      context: .
-      dockerfile: services/ingestion/Dockerfile
-    depends_on:
-      redis:
-        condition: service_healthy
-      mediamtx:
-        condition: service_started
-    volumes:
-      - ./data/cameras.json:/config/cameras.json:ro
-      - frames_data:/tmp/frames
-    deploy:
-      resources:
-        limits:
-          cpus: "4"
-          memory: 2G
-
-  # ─── Alert Engine — desactivado (profile: cameras) ───────────────────────────
-
-  alert_engine:
-    <<: *app-base
-    profiles: ["cameras"]
-    build:
-      context: .
-      dockerfile: services/alert_engine/Dockerfile
-    depends_on:
-      redis:
-        condition: service_healthy
-      postgres:
-        condition: service_healthy
-
-  # ─── API ─────────────────────────────────────────────────────────────────────
-
-  api:
-    <<: *app-base
-    build:
-      context: .
-      dockerfile: services/api/Dockerfile
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    volumes:
-      - ./data/cameras.json:/config/cameras.json:ro
+      dockerfile: Dockerfile
     ports:
       - "8000:8000"
-
-  # ─── Nginx — ingress ─────────────────────────────────────────────────────────
-
-  nginx:
-    image: nginx:alpine
-    <<: [*restart, *logging]
-    networks:
-      - vigilance_net
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:-password}@db:5432/${POSTGRES_DB:-vigilance}
+      REDIS_URL: redis://redis:6379/0
+      PORT: 8000
     depends_on:
-      - api
-      - ai_engine
-    ports:
-      - "80:80"
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file: .env
     volumes:
-      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
-
-# ── Networks ───────────────────────────────────────────────────────────────────
-
-networks:
-  vigilance_net:
-    driver: bridge
-
-# ── Volumes ────────────────────────────────────────────────────────────────────
+      - ./:/app
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
 volumes:
-  redis_data:
   postgres_data:
   minio_data:
-  frames_data:
-  hf_cache:   # caché de modelos HuggingFace (VideoMAE ~1.2 GB)
