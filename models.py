@@ -75,7 +75,7 @@ class Alert(Base):
     confidence = Column(Float)
     severity = Column(String, default="medium")  # low, medium, high, critical
     description = Column(String)
-    metadata = Column(JSON, nullable=True)
+    alert_metadata = Column("metadata", JSON)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     acknowledged = Column(Boolean, default=False)
     

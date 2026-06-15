@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import Depends, HTTPException, status
-from fastapi.security import HTTPBearer, HTTPAuthCredential
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 
@@ -38,7 +38,7 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
     return encoded_jwt
 
 
-async def verify_local_server_token(credentials: HTTPAuthCredential = Depends(security)) -> str:
+async def verify_local_server_token(credentials: HTTPAuthorizationCredentials = Depends(security)) -> str:
     """
     Verificar token del servidor local
     
@@ -57,7 +57,7 @@ async def verify_local_server_token(credentials: HTTPAuthCredential = Depends(se
     )
 
 
-async def verify_jwt_token(credentials: HTTPAuthCredential = Depends(security)):
+async def verify_jwt_token(credentials: HTTPAuthorizationCredentials = Depends(security)):
     """Verificar JWT token del usuario"""
     token = credentials.credentials
     
