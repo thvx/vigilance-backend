@@ -9,8 +9,8 @@ WebSocket Hub para alertas en tiempo real a clientes
 """
 
 import logging
-import json
 import asyncio
+import contextlib
 from typing import Dict, Set
 from datetime import datetime, timezone
 
@@ -103,12 +103,13 @@ class WebSocketHub:
         disconnected = []
         sent_count = 0
         
-        for client_id, ws in self.active_connections.items():
-            if camera_id in self.subscriptions.get(client_id, set()):
+        for client_id, ws in list(self.active_connections.items()):
+            subscriptions = self.subscriptions.get(client_id, set())
+            if camera_id in subscriptions:
                 try:
                     await asyncio.wait_for(
                         ws.send_json(message),
-                        timeout=0.5  # Más estricto para frames
+                        timeout=0.1
                     )
                     sent_count += 1
                 except Exception as e:
@@ -157,3 +158,42 @@ class WebSocketHub:
     def get_subscriptions(self, client_id: str) -> Set[str]:
         """Obtener cámaras suscritas por cliente"""
         return self.subscriptions.get(client_id, set())
+
+    async def handle_client_message(self, client_id: str, data: str):
+        """Procesar mensajes livianos del frontend."""
+        import json
+
+        try:
+            message = json.loads(data)
+        except json.JSONDecodeError:
+            return
+
+        message_type = message.get("type")
+        camera_id = message.get("camera_id")
+
+        if message_type == "subscribe_camera" and camera_id:
+            self.subscribe(client_id, camera_id)
+            await self._send_ack(client_id, message_type, camera_id)
+        elif message_type == "unsubscribe_camera" and camera_id:
+            self.unsubscribe(client_id, camera_id)
+            await self._send_ack(client_id, message_type, camera_id)
+        elif message_type == "clear_subscriptions":
+            if client_id in self.subscriptions:
+                self.subscriptions[client_id].clear()
+            await self._send_ack(client_id, message_type, None)
+
+    async def _send_ack(self, client_id: str, message_type: str, camera_id: str | None):
+        ws = self.active_connections.get(client_id)
+        if not ws:
+            return
+
+        with contextlib.suppress(Exception):
+            await ws.send_json({
+                "type": "subscription_ack",
+                "action": message_type,
+                "camera_id": camera_id,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            })
+
+
+ws_hub = WebSocketHub()

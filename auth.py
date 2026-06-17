@@ -5,6 +5,7 @@ Autenticación para servidores locales y usuarios frontend
 """
 
 from datetime import datetime, timedelta, timezone
+from hmac import compare_digest
 from typing import Optional
 
 from fastapi import Depends, HTTPException, status
@@ -15,7 +16,7 @@ from passlib.context import CryptContext
 from config import settings
 
 security = HTTPBearer()
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
 
 
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
@@ -48,7 +49,7 @@ async def verify_local_server_token(credentials: HTTPAuthorizationCredentials = 
     
     # Verificar si es un token local válido
     for server_id, valid_token in settings.LOCAL_SERVER_TOKENS.items():
-        if token == valid_token:
+        if compare_digest(token, valid_token):
             return server_id
     
     raise HTTPException(

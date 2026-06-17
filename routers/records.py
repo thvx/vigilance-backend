@@ -8,7 +8,7 @@ from sqlalchemy import select
 
 from database import get_db
 from models import Frame, Alert
-from services.ingestion_service import IngestionService
+from services.ingestion_service import get_external_camera_id
 
 router = APIRouter()
 
@@ -33,6 +33,7 @@ async def get_frames(
             {
                 "id": f.id,
                 "camera_id": f.camera_id,
+                "external_camera_id": get_external_camera_id(f.camera_id),
                 "timestamp": f.timestamp.isoformat(),
                 "width": f.width,
                 "height": f.height,
@@ -70,6 +71,7 @@ async def get_alerts_history(
             {
                 "id": a.id,
                 "camera_id": a.camera_id,
+                "external_camera_id": get_external_camera_id(a.camera_id),
                 "alert_type": a.alert_type,
                 "confidence": a.confidence,
                 "severity": a.severity,

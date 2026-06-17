@@ -1,12 +1,8 @@
 """
 backend_external/services/alert_service.py
-─────────────────────────────────────────────────────────
-Lógica de generación y gestión de alertas
 """
-
 import logging
 import uuid
-from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,7 +15,7 @@ log = logging.getLogger("alert_service")
 
 class AlertService:
     """Servicio de gestión de alertas"""
-    
+
     @staticmethod
     async def create_alert(
         camera_id: str,
@@ -29,16 +25,11 @@ class AlertService:
         description: str = "",
         frame_id: Optional[str] = None,
         metadata: Optional[dict] = None,
-        db: Optional[AsyncSession] = None
+        db: Optional[AsyncSession] = None,
     ) -> Optional[str]:
-        """
-        Crear nueva alerta
-        
-        Retorna: alert_id
-        """
+        """Crear nueva alerta. Retorna: alert_id"""
         if not db:
             return None
-        
         try:
             alert = Alert(
                 id=str(uuid.uuid4()),
@@ -48,29 +39,22 @@ class AlertService:
                 confidence=confidence,
                 severity=severity,
                 description=description,
-                metadata=metadata or {},
-                created_at=datetime.now(timezone.utc),
-                acknowledged=False
+                alert_metadata=metadata or {},  # nombre correcto del campo
+                acknowledged=False,
+                # created_at: omitido, lo pone PostgreSQL via server_default
             )
-            
             db.add(alert)
             await db.commit()
-            
             metrics.record_alert_generated()
             log.info(f"✓ Alerta creada: {alert.id} ({alert_type})")
-            
             return alert.id
-            
         except Exception as e:
             log.error(f"Error creando alerta: {e}")
             await db.rollback()
             return None
-    
+
     @staticmethod
-    async def acknowledge_alert(
-        alert_id: str,
-        db: AsyncSession
-    ) -> bool:
+    async def acknowledge_alert(alert_id: str, db: AsyncSession) -> bool:
         """Marcar alerta como reconocida"""
         try:
             alert = await db.get(Alert, alert_id)
