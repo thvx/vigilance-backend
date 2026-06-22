@@ -21,7 +21,7 @@ CAMERAS = [
         "name": "Tupac Amaru / Chinchaysuyo (Mercado Inca)",
         "fps": 15,
         "resolution": "1920x1080",
-        "location": "1°58'48.3''S 77°03'32.0''W",
+        "location": "11°58'48.3''S 77°03'32.0''W",
     },
     {
         "id": "CAM 36",
@@ -106,10 +106,10 @@ async def seed_initial_data(db: AsyncSession) -> None:
                 id=username,
                 username=username,
                 email=email,
+                hashed_password=password_hash,
+                force_password_change=True,
             )
             db.add(user)
-
-        user.hashed_password = password_hash
         user.role = role
         user.is_active = True
 

@@ -1,15 +1,18 @@
 """
-backend_external/models.py
+models.py — ORM models with optimized indexes for query performance.
 """
-from sqlalchemy import Column, String, DateTime, Float, Integer, JSON, Boolean, ForeignKey, func
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import relationship
 
-Base = declarative_base()
+from sqlalchemy import (
+    Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, JSON, String, func,
+)
+from sqlalchemy.orm import DeclarativeBase, relationship
+
+
+class Base(DeclarativeBase):
+    pass
 
 
 class ServerLocal(Base):
-    """Servidor local registrado"""
     __tablename__ = "servers_local"
 
     id = Column(String, primary_key=True)
@@ -24,12 +27,15 @@ class ServerLocal(Base):
 
 
 class Camera(Base):
-    """Cámara IP"""
     __tablename__ = "cameras"
+    __table_args__ = (
+        Index("ix_cameras_server_local_id", "server_local_id"),
+        Index("ix_cameras_status", "status"),
+    )
 
     id = Column(String, primary_key=True)
     name = Column(String, nullable=True)
-    location = Column(String, nullable=True)          # coordenadas geográficas
+    location = Column(String, nullable=True)
     server_local_id = Column(String, ForeignKey("servers_local.id"))
     resolution = Column(String, default="1920x1080")
     fps = Column(Integer, default=15)
@@ -42,8 +48,13 @@ class Camera(Base):
 
 
 class Frame(Base):
-    """Frame capturado de cámara"""
     __tablename__ = "frames"
+    __table_args__ = (
+        Index("ix_frames_timestamp_desc", "timestamp", postgresql_using="btree"),
+        Index("ix_frames_camera_id", "camera_id"),
+        Index("ix_frames_camera_ts", "camera_id", "timestamp"),
+        Index("ix_frames_processed", "processed", "camera_id"),
+    )
 
     id = Column(String, primary_key=True)
     camera_id = Column(String, ForeignKey("cameras.id"))
@@ -61,8 +72,14 @@ class Frame(Base):
 
 
 class Alert(Base):
-    """Alerta generada por IA o evento"""
     __tablename__ = "alerts"
+    __table_args__ = (
+        Index("ix_alerts_created_at_desc", "created_at", postgresql_using="btree"),
+        Index("ix_alerts_camera_id", "camera_id"),
+        Index("ix_alerts_active", "acknowledged", "created_at"),
+        Index("ix_alerts_type", "alert_type"),
+        Index("ix_alerts_camera_created", "camera_id", "created_at"),
+    )
 
     id = Column(String, primary_key=True)
     camera_id = Column(String, ForeignKey("cameras.id"))
@@ -72,6 +89,8 @@ class Alert(Base):
     severity = Column(String, default="medium")
     description = Column(String)
     alert_metadata = Column("metadata", JSON)
+    clip_url = Column(String, nullable=True)
+    thumbnail_url = Column(String, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     acknowledged = Column(Boolean, default=False)
 
@@ -80,13 +99,17 @@ class Alert(Base):
 
 
 class User(Base):
-    """Usuario del sistema"""
     __tablename__ = "users"
 
     id = Column(String, primary_key=True)
     username = Column(String, unique=True, nullable=False)
     email = Column(String, unique=True, nullable=False)
+    first_name = Column(String, nullable=True)
+    last_name = Column(String, nullable=True)
     hashed_password = Column(String)
     role = Column(String, default="viewer")
     is_active = Column(Boolean, default=True)
+    force_password_change = Column(Boolean, default=True, nullable=False)
+    password_changed_at = Column(DateTime(timezone=True), nullable=True)
+    last_login = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())

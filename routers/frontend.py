@@ -1,27 +1,29 @@
 """
-Rutas de compatibilidad para vigilance-frontend.
+/api/* — compatibility routes for vigilance-frontend.
 
-El frontend actual consume /api/* y espera respuestas planas. Las rutas /api/v1/*
-se mantienen para integraciones externas como local_server.
+Uses the same repositories/services as v1 routes but formats
+output to match the frontend's expected payload shape.
 """
 
 from __future__ import annotations
 
+import math
 import re
-from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
-from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
-from database import get_db
-from models import Alert, Camera
+from auth import require_any_authenticated, require_operator
+from core.dependencies import get_alert_repo, get_camera_repo
+from repositories import AlertRepository, CameraRepository
+from services.camera_service import CameraService
 from services.ingestion_service import get_external_camera_id
 from services.live_frame_store import live_frame_store
+from models import Alert, Camera
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(require_any_authenticated)])
 
+
+# ── Payload formatters ────────────────────────────────────────────
 
 def _dms_to_decimal(value: str) -> float:
     match = re.search(r"(\d+)°(\d+)'([\d.]+)''([NSEW])", value)
@@ -44,6 +46,8 @@ def _coordinates(location: str | None) -> tuple[float, float]:
 
 
 def _camera_payload(camera: Camera) -> dict:
+    from core.metrics import metrics
+
     lat, lng = _coordinates(camera.location)
     external_id = get_external_camera_id(camera.id)
     return {
@@ -51,16 +55,16 @@ def _camera_payload(camera: Camera) -> dict:
         "external_id": external_id,
         "name": camera.name,
         "location": camera.location or "",
-        "zone": camera.server_local_id,
-        "model": "local_server",
+        "zone": camera.server_local_id or "",
+        "model": camera.server_local_id or "",
         "ip": "",
-        "hls_url": f"/api/streams/{camera.id}/hls",
+        "hls_url": None,
         "lat": lat,
         "lng": lng,
         "status": camera.status,
         "fps": camera.fps,
         "resolution": camera.resolution,
-        "latency_ms": 0,
+        "latency_ms": round(metrics.get_avg_latency_ms(), 1),
     }
 
 
@@ -78,8 +82,8 @@ def _alert_payload(alert: Alert) -> dict:
         "severity": alert.severity,
         "confidence": alert.confidence,
         "timestamp": alert.created_at.isoformat(),
-        "thumbnail_url": None,
-        "clip_url": None,
+        "thumbnail_url": getattr(alert, "thumbnail_url", None),
+        "clip_url": getattr(alert, "clip_url", None),
         "pa_triggered": alert.severity in {"high", "critical"},
         "related_cameras": [],
         "validation_status": "confirmed" if alert.acknowledged else "pending",
@@ -88,21 +92,28 @@ def _alert_payload(alert: Alert) -> dict:
     }
 
 
+def _haversine(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    R = 6_371_000
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lng2 - lng1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * R * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+# ── Cameras ───────────────────────────────────────────────────────
+
 @router.get("/cameras")
-async def get_cameras(db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(Camera).order_by(Camera.id))
-    return [_camera_payload(camera) for camera in result.scalars().all()]
+async def get_cameras(camera_repo: CameraRepository = Depends(get_camera_repo)):
+    cameras = await camera_repo.get_all()
+    return [_camera_payload(c) for c in cameras]
 
 
 @router.get("/cameras/{camera_id}/snapshot.jpg")
 async def get_camera_snapshot(camera_id: str):
     frame = live_frame_store.get_latest(camera_id)
     if not frame:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Snapshot no disponible todavia"
-        )
-
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Snapshot no disponible todavia")
     return Response(
         content=frame.jpeg_bytes,
         media_type="image/jpeg",
@@ -115,24 +126,52 @@ async def get_camera_snapshot(camera_id: str):
     )
 
 
+@router.get("/cameras/{camera_id}/nearest")
+async def get_nearest_cameras(
+    camera_id: str,
+    count: int = 3,
+    camera_repo: CameraRepository = Depends(get_camera_repo),
+):
+    target = await camera_repo.get_by_id(camera_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="Camara no encontrada")
+
+    target_lat, target_lng = _coordinates(target.location)
+    all_cameras = await camera_repo.get_all()
+
+    distances = []
+    for cam in all_cameras:
+        if cam.id == camera_id:
+            continue
+        clat, clng = _coordinates(cam.location)
+        if clat == 0.0 and clng == 0.0:
+            continue
+        dist = _haversine(target_lat, target_lng, clat, clng)
+        distances.append((cam, dist))
+
+    distances.sort(key=lambda x: x[1])
+    nearest = distances[:count]
+
+    return [
+        {**_camera_payload(cam), "distance_m": round(dist, 1)}
+        for cam, dist in nearest
+    ]
+
+
 @router.get("/cameras/{camera_id}")
-async def get_camera(camera_id: str, db: AsyncSession = Depends(get_db)):
-    camera = await db.get(Camera, camera_id)
+async def get_camera(camera_id: str, camera_repo: CameraRepository = Depends(get_camera_repo)):
+    camera = await camera_repo.get_by_id(camera_id)
     if not camera:
-        raise HTTPException(status_code=404, detail="Cámara no encontrada")
+        raise HTTPException(status_code=404, detail="Camara no encontrada")
     return _camera_payload(camera)
 
 
+# ── Alerts ────────────────────────────────────────────────────────
+
 @router.get("/alerts/active")
-async def get_active_alerts(db: AsyncSession = Depends(get_db)):
-    result = await db.execute(
-        select(Alert)
-        .options(selectinload(Alert.camera))
-        .where(Alert.acknowledged.is_(False))
-        .order_by(Alert.created_at.desc())
-        .limit(50)
-    )
-    return [_alert_payload(alert) for alert in result.scalars().all()]
+async def get_active_alerts(alert_repo: AlertRepository = Depends(get_alert_repo)):
+    alerts = await alert_repo.get_active(limit=50)
+    return [_alert_payload(a) for a in alerts]
 
 
 @router.get("/alerts")
@@ -140,52 +179,41 @@ async def list_alerts(
     search: str | None = None,
     page: int = 1,
     page_size: int = 50,
-    db: AsyncSession = Depends(get_db),
+    alert_repo: AlertRepository = Depends(get_alert_repo),
 ):
-    query = select(Alert).options(selectinload(Alert.camera)).order_by(Alert.created_at.desc())
-    if search:
-        query = query.where(Alert.description.ilike(f"%{search}%"))
-
-    result = await db.execute(query.limit(page_size).offset((page - 1) * page_size))
-    items = [_alert_payload(alert) for alert in result.scalars().all()]
-
-    total_result = await db.execute(select(func.count()).select_from(query.subquery()))
+    items, total = await alert_repo.get_paginated(
+        page=page, page_size=page_size, search=search,
+    )
     return {
-        "total": total_result.scalar_one(),
+        "total": total,
         "page": page,
         "page_size": page_size,
-        "items": items,
+        "items": [_alert_payload(a) for a in items],
     }
 
 
 @router.get("/alerts/{alert_id}")
-async def get_alert(alert_id: str, db: AsyncSession = Depends(get_db)):
-    result = await db.execute(
-        select(Alert)
-        .options(selectinload(Alert.camera))
-        .where(Alert.id == alert_id)
-    )
-    alert = result.scalar_one_or_none()
+async def get_alert(alert_id: str, alert_repo: AlertRepository = Depends(get_alert_repo)):
+    alert = await alert_repo.get_by_id(alert_id, load_camera=True)
     if not alert:
         raise HTTPException(status_code=404, detail="Alerta no encontrada")
     return _alert_payload(alert)
 
 
 @router.patch("/alerts/{alert_id}/validate")
-async def validate_alert(alert_id: str, payload: dict, db: AsyncSession = Depends(get_db)):
-    result = await db.execute(
-        select(Alert)
-        .options(selectinload(Alert.camera))
-        .where(Alert.id == alert_id)
-    )
-    alert = result.scalar_one_or_none()
+async def validate_alert(
+    alert_id: str,
+    payload: dict,
+    alert_repo: AlertRepository = Depends(get_alert_repo),
+):
+    value = payload.get("status") == "confirmed"
+    alert = await alert_repo.set_acknowledged(alert_id, value)
     if not alert:
         raise HTTPException(status_code=404, detail="Alerta no encontrada")
-    alert.acknowledged = payload.get("status") == "confirmed"
-    await db.commit()
-    await db.refresh(alert)
     return _alert_payload(alert)
 
+
+# ── Records ───────────────────────────────────────────────────────
 
 @router.get("/records")
 async def list_records(
@@ -194,38 +222,32 @@ async def list_records(
     validation: str | None = None,
     page: int = 1,
     page_size: int = 100,
-    db: AsyncSession = Depends(get_db),
+    alert_repo: AlertRepository = Depends(get_alert_repo),
 ):
-    query = select(Alert).options(selectinload(Alert.camera)).order_by(Alert.created_at.desc())
-    if search:
-        query = query.where(Alert.description.ilike(f"%{search}%"))
-    if crime_type:
-        query = query.where(Alert.alert_type == crime_type)
+    acknowledged = None
     if validation == "confirmed":
-        query = query.where(Alert.acknowledged.is_(True))
+        acknowledged = True
     elif validation == "pending":
-        query = query.where(Alert.acknowledged.is_(False))
+        acknowledged = False
 
-    result = await db.execute(query.limit(page_size).offset((page - 1) * page_size))
-    data = [_alert_payload(alert) for alert in result.scalars().all()]
-
-    total_result = await db.execute(select(func.count()).select_from(query.subquery()))
+    items, total = await alert_repo.get_paginated(
+        page=page,
+        page_size=page_size,
+        search=search,
+        alert_type=crime_type,
+        acknowledged=acknowledged,
+    )
     return {
-        "data": data,
-        "total": total_result.scalar_one(),
+        "data": [_alert_payload(a) for a in items],
+        "total": total,
         "page": page,
         "page_size": page_size,
     }
 
 
 @router.get("/records/{record_id}")
-async def get_record(record_id: str, db: AsyncSession = Depends(get_db)):
-    result = await db.execute(
-        select(Alert)
-        .options(selectinload(Alert.camera))
-        .where(Alert.id == record_id)
-    )
-    alert = result.scalar_one_or_none()
+async def get_record(record_id: str, alert_repo: AlertRepository = Depends(get_alert_repo)):
+    alert = await alert_repo.get_by_id(record_id, load_camera=True)
     if not alert:
         raise HTTPException(status_code=404, detail="Registro no encontrado")
     return _alert_payload(alert)
@@ -233,49 +255,33 @@ async def get_record(record_id: str, db: AsyncSession = Depends(get_db)):
 
 @router.get("/records/{record_id}/clip")
 async def get_record_clip(record_id: str):
-    raise HTTPException(
-        status_code=status.HTTP_404_NOT_FOUND,
-        detail="Clip no disponible en backend central"
-    )
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Clip no disponible en backend central")
 
+
+# ── Metrics ───────────────────────────────────────────────────────
 
 @router.get("/metrics/system")
-async def get_system_metrics(db: AsyncSession = Depends(get_db)):
-    total = await db.scalar(select(func.count()).select_from(Camera))
-    online = await db.scalar(select(func.count()).select_from(Camera).where(Camera.status == "online"))
-    alerts_today = await db.scalar(
-        select(func.count())
-        .select_from(Alert)
-        .where(Alert.created_at >= datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0))
-    )
-    return {
-        "total_cameras": total or 0,
-        "online_cameras": online or 0,
-        "offline_cameras": (total or 0) - (online or 0),
-        "warning_cameras": 0,
-        "alerts_today": alerts_today or 0,
-        "avg_latency_ms": 0,
-        "avg_fps": 15,
-        "model_accuracy": 0,
-        "uptime_pct": 100,
-        "processing_fps": 0,
-    }
+async def get_system_metrics(
+    camera_repo: CameraRepository = Depends(get_camera_repo),
+    alert_repo: AlertRepository = Depends(get_alert_repo),
+):
+    return await CameraService.get_system_metrics(camera_repo, alert_repo)
 
 
 @router.get("/metrics/cameras")
-async def get_camera_metrics(db: AsyncSession = Depends(get_db)):
-    cameras = await get_cameras(db)
-    return {"cameras": cameras, "total": len(cameras)}
+async def get_camera_metrics(camera_repo: CameraRepository = Depends(get_camera_repo)):
+    cameras = await camera_repo.get_all()
+    payloads = [_camera_payload(c) for c in cameras]
+    return {"cameras": payloads, "total": len(payloads)}
 
+
+# ── Stubs ─────────────────────────────────────────────────────────
 
 @router.get("/streams/{camera_id}/hls")
 @router.get("/streams/genetec/{camera_id}/hls")
 @router.get("/streams/mobile/{camera_id}/hls")
 async def get_stream(camera_id: str):
-    raise HTTPException(
-        status_code=status.HTTP_404_NOT_FOUND,
-        detail="Streaming directo no disponible en backend central"
-    )
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Streaming directo no disponible en backend central")
 
 
 @router.get("/export/alerts/excel")

@@ -1,7 +1,3 @@
-"""
-backend_external/routers/__init__.py
-"""
+from . import ai, alerts, cameras, records, auth, ingest, frontend
 
-from . import alerts, cameras, records, auth, ingest, frontend
-
-__all__ = ["alerts", "cameras", "records", "auth", "ingest", "frontend"]
+__all__ = ["ai", "alerts", "cameras", "records", "auth", "ingest", "frontend"]

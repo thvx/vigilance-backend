@@ -22,7 +22,7 @@ class CacheManager:
     async def connect(self):
         """Conectar a Redis"""
         self.redis = await redis.from_url(self.redis_url, decode_responses=True)
-        log.info("✓ Redis conectado")
+        log.info("Redis conectado")
     
     async def disconnect(self):
         """Desconectar de Redis"""

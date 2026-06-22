@@ -7,6 +7,7 @@ pydantic==2.7.1
 pydantic-settings==2.1.0
 asyncpg==0.29.0
 sqlalchemy[asyncio]==2.0.30
+alembic>=1.13.0
 redis[hiredis]==5.0.4
 websockets==12.0
 aiofiles==23.2.1
@@ -15,10 +16,11 @@ aiofiles==23.2.1
 psycopg2-binary==2.9.9
 gunicorn==21.2.0
 
-# AI Engine
-# torch>=2.0.0
-# torchvision>=0.15.0
-# transformers>=4.35.0
-# opencv-python-headless>=4.8.0
-# numpy>=1.24.0
-# Pillow>=9.0.0
+# AI Engine — VideoMAE + ONNX
+torch>=2.3.0
+torchvision>=0.18.0
+transformers>=4.40.0
+onnxruntime>=1.18.0
+opencv-python-headless>=4.9.0
+numpy>=1.26.0
+Pillow>=10.3.0

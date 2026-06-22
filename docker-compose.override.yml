@@ -1,0 +1,22 @@
+# Override para desarrollo local — hot reload y puertos de debug
+# Este archivo se aplica automaticamente con docker-compose up
+services:
+  db:
+    ports:
+      - "5432:5432"
+
+  redis:
+    ports:
+      - "6379:6379"
+
+  minio:
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+
+  backend:
+    volumes:
+      - ./:/app
+      - clips_data:/app/data/clips
+      - models_data:/app/data/models
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
