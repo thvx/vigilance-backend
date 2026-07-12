@@ -1,12 +1,12 @@
 """
-AI pipeline — real-time per-frame classification with ONNX (~5-10ms/frame).
+AI pipeline — real-time anomaly classification.
 
-ONNX classifier is the primary engine (per-frame, 5+ fps easy on CPU).
-VideoMAE is optional and only loaded when explicitly enabled + available.
+Pipeline: YOLO11n (person detector) → MobileNetV2 (embedding) →
+circular buffer (32 embeddings/camera) → LSTM classifier.
 
 Flow:
-  ingestion feeds jpeg_bytes → clip buffer + sample at 5fps
-  each sampled frame → ONNX classify in ThreadPool
+  ingestion feeds jpeg_bytes → clip buffer + sample at 15fps
+  each sampled frame → AnomalyClassifier in ThreadPool
   anomaly detected → save 30s clip → create alert → broadcast WebSocket
 """
 
@@ -28,15 +28,14 @@ from .schemas import ClassificationResult
 
 log = logging.getLogger("ai.pipeline")
 
-SAMPLE_INTERVAL_S = 0.20  # 5 fps classification rate
+SAMPLE_INTERVAL_S = 1.0 / 15  # 15 fps classification rate — matches production.target_fps
 COOLDOWN_SECONDS = 30.0
 
 
 class AIPipeline:
 
     def __init__(self):
-        self._onnx = None
-        self._videomae = None
+        self._classifier = None
         self._clip_recorder = None
         self._executor: ThreadPoolExecutor | None = None
         self._running = False
@@ -52,11 +51,17 @@ class AIPipeline:
     # ── lifecycle ─────────────────────────────────────────────────
 
     async def initialize(self, config) -> None:
-        from .classifier import ONNXClassifier, VideoMAEClassifier
+        from .classifier import AnomalyClassifier
         from .clip_recorder import ClipRecorder
 
         self._status = "loading"
         log.info("Inicializando AI Pipeline...")
+
+        if not config.AI_ENGINE_ENABLED:
+            log.info("AI Engine deshabilitado por configuracion")
+            self._status = "disabled"
+            self._running = False
+            return
 
         self._clip_recorder = ClipRecorder(output_dir=config.AI_CLIPS_DIR)
         self._executor = ThreadPoolExecutor(
@@ -66,39 +71,23 @@ class AIPipeline:
 
         loop = asyncio.get_event_loop()
 
-        # Primary: ONNX (per-frame, fast)
-        self._onnx = ONNXClassifier(model_path=config.AI_ONNX_MODEL_PATH)
-        onnx_ok = await loop.run_in_executor(self._executor, self._onnx.load)
-        if onnx_ok:
-            log.info("ONNX classifier listo — clasificacion per-frame habilitada")
-
-            # warm-up: run one dummy inference to JIT-compile ONNX graph
-            dummy = np.zeros((64, 64, 3), dtype=np.uint8)
-            await loop.run_in_executor(self._executor, self._onnx.classify_frame, dummy)
-            log.info("ONNX warm-up completado")
-        else:
-            log.error("ONNX classifier NO disponible — AI deshabilitado")
+        self._classifier = AnomalyClassifier(
+            model_path=config.AI_LSTM_MODEL_PATH,
+            yolo_model_path=config.AI_YOLO_MODEL_PATH,
+            device=config.AI_DEVICE,
+            detector_confidence=config.AI_DETECTOR_CONFIDENCE,
+            buffer_size=config.AI_BUFFER_SIZE,
+            alert_threshold=config.AI_ALERT_THRESHOLD,
+        )
+        # load() also warms up the MobileNetV2 + LSTM graphs
+        loaded = await loop.run_in_executor(self._executor, self._classifier.load)
+        if not loaded:
+            log.error("Pipeline de anomalias NO disponible — AI deshabilitado")
             self._status = "error_no_model"
             self._running = False
             return
 
-        # Secondary/optional: VideoMAE (temporal, only if torch available)
-        if config.AI_ENGINE_ENABLED:
-            try:
-                self._videomae = VideoMAEClassifier(
-                    model_id=config.AI_VIDEOMAE_MODEL,
-                    device=config.AI_DEVICE,
-                    half_precision=config.AI_HALF_PRECISION,
-                )
-                vmae_ok = await loop.run_in_executor(self._executor, self._videomae.load)
-                if vmae_ok:
-                    log.info("VideoMAE cargado como validador secundario")
-                else:
-                    log.info("VideoMAE no disponible — usando solo ONNX")
-                    self._videomae = None
-            except Exception as e:
-                log.info("VideoMAE no disponible (%s) — usando solo ONNX", e)
-                self._videomae = None
+        log.info("Pipeline de anomalias listo (YOLO -> MobileNetV2 -> LSTM)")
 
         self._running = True
         self._status = "ready"
@@ -154,7 +143,7 @@ class AIPipeline:
         jpeg_bytes: bytes,
         timestamp: float,
     ) -> None:
-        if not self._running or not self._onnx or not self._onnx.ready:
+        if not self._running or not self._classifier or not self._classifier.ready:
             return
 
         # cooldown per camera
@@ -167,7 +156,8 @@ class AIPipeline:
         # decode + classify in thread pool (releases GIL)
         result: Optional[ClassificationResult] = await loop.run_in_executor(
             self._executor,
-            self._onnx_classify_jpeg,
+            self._classify_jpeg,
+            camera_id,
             jpeg_bytes,
         )
 
@@ -197,12 +187,12 @@ class AIPipeline:
 
         await self._create_alert(camera_id, result, clip_url, thumbnail_url)
 
-    def _onnx_classify_jpeg(self, jpeg_bytes: bytes) -> Optional[ClassificationResult]:
+    def _classify_jpeg(self, camera_id: str, jpeg_bytes: bytes) -> Optional[ClassificationResult]:
         arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
         frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if frame is None:
             return None
-        return self._onnx.classify_frame(frame)
+        return self._classifier.classify_frame(camera_id, frame)
 
     # ── alert creation ────────────────────────────────────────────
 
@@ -270,6 +260,18 @@ class AIPipeline:
 
         log.info("Alerta %s creada → %s", alert_id, result.crime_type.value)
 
+        from services.pa_service import should_trigger_pa, dispatch_pa_for_alert
+        if should_trigger_pa(result.severity.value, result.crime_type.value):
+            triggered = await dispatch_pa_for_alert(
+                camera_id=camera_id,
+                alert_type=result.crime_type.value,
+                severity=result.severity.value,
+                location=alert.description,
+                alert_id=alert_id,
+            )
+            if triggered:
+                log.info("PA disparado para %s", camera_id)
+
     # ── status ────────────────────────────────────────────────────
 
     def get_status(self) -> dict:
@@ -287,10 +289,8 @@ class AIPipeline:
             "sample_fps": 1.0 / SAMPLE_INTERVAL_S,
         }
 
-        if self._onnx:
-            stats["onnx"] = self._onnx.get_stats()
-        if self._videomae:
-            stats["videomae"] = self._videomae.get_stats()
+        if self._classifier:
+            stats["classifier"] = self._classifier.get_stats()
         if self._clip_recorder:
             stats["clip_buffers"] = self._clip_recorder.get_buffer_stats()
 

@@ -5,11 +5,11 @@ from __future__ import annotations
 
 import os
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from auth import pwd_context
-from models import Camera, ServerLocal, User
+from models import Camera, ServerLocal, Speaker, User
 from services.ingestion_service import build_central_camera_id
 
 DEFAULT_SERVER_ID = "local_1"
@@ -60,6 +60,15 @@ CAMERAS = [
     },
 ]
 
+SPEAKERS = [
+    {"id": "SPK_29", "camera_id": "CAM 29", "ip": "10.90.10.129", "port": 80, "name": "Altavoz Tupac Amaru / Chinchaysuyo"},
+    {"id": "SPK_36", "camera_id": "CAM 36", "ip": "10.90.10.136", "port": 80, "name": "Altavoz Tupac Amaru / Los Pinos"},
+    {"id": "SPK_44", "camera_id": "CAM 44", "ip": "10.90.10.144", "port": 80, "name": "Altavoz Tupac Amaru / Pacifico"},
+    {"id": "SPK_47", "camera_id": "CAM 47", "ip": "10.90.10.147", "port": 80, "name": "Altavoz Condorcanqui"},
+    {"id": "SPK_50", "camera_id": "CAM 50", "ip": "10.90.10.150", "port": 80, "name": "Altavoz Tupac Amaru / Izaguirre"},
+    {"id": "SPK_74", "camera_id": "CAM 74", "ip": "10.90.10.174", "port": 80, "name": "Altavoz Av. Industrial / Pacifico"},
+]
+
 USERS = [
     ("admin1", "admin1@vigilance.local", "admin"),
     ("admin2", "admin2@vigilance.local", "admin"),
@@ -72,6 +81,11 @@ USERS = [
 
 async def seed_initial_data(db: AsyncSession) -> None:
     """Cargar datos base de forma idempotente."""
+    # Cada worker de uvicorn ejecuta el seed al arrancar; el lock advisory
+    # los serializa para que los get() de los siguientes ya vean lo insertado
+    # (se libera solo al hacer commit/rollback).
+    await db.execute(text("SELECT pg_advisory_xact_lock(730031)"))
+
     server = await db.get(ServerLocal, DEFAULT_SERVER_ID)
     if not server:
         server = ServerLocal(
@@ -96,6 +110,22 @@ async def seed_initial_data(db: AsyncSession) -> None:
         camera.location = camera_data["location"]
         camera.fps = camera_data["fps"]
         camera.resolution = camera_data["resolution"]
+
+    for spk_data in SPEAKERS:
+        central_cam = build_central_camera_id(DEFAULT_SERVER_ID, spk_data["camera_id"])
+        speaker = await db.get(Speaker, spk_data["id"])
+        if not speaker:
+            speaker = Speaker(
+                id=spk_data["id"],
+                camera_id=central_cam,
+                server_local_id=DEFAULT_SERVER_ID,
+                enabled=False,
+                status="unknown",
+            )
+            db.add(speaker)
+        speaker.name = spk_data["name"]
+        speaker.ip = spk_data["ip"]
+        speaker.port = spk_data["port"]
 
     password_hash = pwd_context.hash(DEFAULT_SEED_PASSWORD)
     for username, email, role in USERS:

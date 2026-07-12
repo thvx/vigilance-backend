@@ -1,9 +1,3 @@
-"""
-backend_external/core/cache.py
-─────────────────────────────────────────────────────────
-Cache con Redis para baja latencia
-"""
-
 import redis.asyncio as redis
 from typing import Optional, Any
 import json

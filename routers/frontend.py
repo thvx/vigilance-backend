@@ -9,16 +9,36 @@ from __future__ import annotations
 
 import math
 import re
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 
 from auth import require_any_authenticated, require_operator
+from config import settings
 from core.dependencies import get_alert_repo, get_camera_repo
 from repositories import AlertRepository, CameraRepository
 from services.camera_service import CameraService
 from services.ingestion_service import get_external_camera_id
 from services.live_frame_store import live_frame_store
 from models import Alert, Camera
+
+VALID_VALIDATION_STATUSES = {"pending", "confirmed", "false_positive"}
+
+
+def _delete_clip_files(clip_url: str | None, thumbnail_url: str | None) -> None:
+    """Best-effort removal of the mp4/jpg backing a deleted alert."""
+    base = Path(settings.AI_CLIPS_DIR).resolve()
+    for url in (clip_url, thumbnail_url):
+        if not url or not url.startswith("/media/clips/"):
+            continue
+        rel = url.removeprefix("/media/clips/")
+        path = (base / rel).resolve()
+        if base not in path.parents:
+            continue
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 router = APIRouter(dependencies=[Depends(require_any_authenticated)])
 
@@ -86,9 +106,9 @@ def _alert_payload(alert: Alert) -> dict:
         "clip_url": getattr(alert, "clip_url", None),
         "pa_triggered": alert.severity in {"high", "critical"},
         "related_cameras": [],
-        "validation_status": "confirmed" if alert.acknowledged else "pending",
+        "validation_status": alert.validation_status,
         "validated_by": None,
-        "validated_at": alert.created_at.isoformat() if alert.acknowledged else None,
+        "validated_at": alert.validated_at.isoformat() if alert.validated_at else None,
     }
 
 
@@ -204,13 +224,29 @@ async def get_alert(alert_id: str, alert_repo: AlertRepository = Depends(get_ale
 async def validate_alert(
     alert_id: str,
     payload: dict,
+    _current_user=Depends(require_operator),
     alert_repo: AlertRepository = Depends(get_alert_repo),
 ):
-    value = payload.get("status") == "confirmed"
-    alert = await alert_repo.set_acknowledged(alert_id, value)
+    status_value = payload.get("status")
+    if status_value not in VALID_VALIDATION_STATUSES:
+        raise HTTPException(status_code=400, detail="status invalido")
+    alert = await alert_repo.set_validation_status(alert_id, status_value)
     if not alert:
         raise HTTPException(status_code=404, detail="Alerta no encontrada")
     return _alert_payload(alert)
+
+
+@router.delete("/alerts/{alert_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_alert(
+    alert_id: str,
+    _current_user=Depends(require_operator),
+    alert_repo: AlertRepository = Depends(get_alert_repo),
+):
+    result = await alert_repo.delete(alert_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Alerta no encontrada")
+    _delete_clip_files(*result)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 # ── Records ───────────────────────────────────────────────────────
@@ -224,18 +260,14 @@ async def list_records(
     page_size: int = 100,
     alert_repo: AlertRepository = Depends(get_alert_repo),
 ):
-    acknowledged = None
-    if validation == "confirmed":
-        acknowledged = True
-    elif validation == "pending":
-        acknowledged = False
+    validation_status = validation if validation in VALID_VALIDATION_STATUSES else None
 
     items, total = await alert_repo.get_paginated(
         page=page,
         page_size=page_size,
         search=search,
         alert_type=crime_type,
-        acknowledged=acknowledged,
+        validation_status=validation_status,
     )
     return {
         "data": [_alert_payload(a) for a in items],
@@ -251,6 +283,19 @@ async def get_record(record_id: str, alert_repo: AlertRepository = Depends(get_a
     if not alert:
         raise HTTPException(status_code=404, detail="Registro no encontrado")
     return _alert_payload(alert)
+
+
+@router.delete("/records/{record_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_record(
+    record_id: str,
+    _current_user=Depends(require_operator),
+    alert_repo: AlertRepository = Depends(get_alert_repo),
+):
+    result = await alert_repo.delete(record_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Registro no encontrado")
+    _delete_clip_files(*result)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/records/{record_id}/clip")

@@ -1,7 +1,3 @@
-"""
-Performance metrics with sliding window for accurate recent stats.
-"""
-
 import asyncio
 import time
 import logging

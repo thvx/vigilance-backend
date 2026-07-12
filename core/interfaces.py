@@ -1,11 +1,3 @@
-"""
-Abstract base classes for service boundaries.
-
-These define the contracts between modules. When a module is
-extracted to its own service, it implements the same interface
-over HTTP/gRPC instead of in-process calls.
-"""
-
 from __future__ import annotations
 
 from abc import ABC, abstractmethod

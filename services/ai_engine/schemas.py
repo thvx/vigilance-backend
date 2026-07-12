@@ -47,53 +47,14 @@ class ClassificationResult:
         self.severity = CRIME_SEVERITY[self.crime_type]
 
 
-# UCF-Crime classes used by the ONNX fallback model
-UCF_CLASSES = [
-    "Abuse", "Arrest", "Arson", "Assault", "Burglary",
-    "Explosion", "Fighting", "NormalVideos", "RoadAccidents",
-    "Robbery", "Shooting", "Shoplifting", "Stealing", "Vandalism",
-]
+# LSTM classes (anomaly_detection_lima v2.0.0) — output order matters,
+# must match dataset.class_to_idx used at training time.
+LSTM_CLASSES = ["Normal", "Violencia", "Robo", "Incidentes"]
 
-UCF_TO_CRIME: dict[str, CrimeType | None] = {
-    "Abuse": CrimeType.ASSAULT,
-    "Arrest": None,
-    "Arson": CrimeType.ARMED_THREAT,
-    "Assault": CrimeType.ASSAULT,
-    "Burglary": CrimeType.INTRUSION,
-    "Explosion": CrimeType.ARMED_THREAT,
-    "Fighting": CrimeType.ASSAULT,
-    "NormalVideos": None,
-    "RoadAccidents": None,
-    "Robbery": CrimeType.ROBBERY,
-    "Shooting": CrimeType.ARMED_THREAT,
-    "Shoplifting": CrimeType.SUSPICIOUS,
-    "Stealing": CrimeType.ROBBERY,
-    "Vandalism": CrimeType.VANDALISM,
-}
-
-# Kinetics-400 labels that map to crime types (VideoMAE output)
-KINETICS_CRIME_MAP: dict[str, CrimeType] = {
-    "punching person": CrimeType.ASSAULT,
-    "punching bag": CrimeType.ASSAULT,
-    "kicking person": CrimeType.ASSAULT,
-    "slapping": CrimeType.ASSAULT,
-    "headbutting": CrimeType.ASSAULT,
-    "wrestling": CrimeType.ASSAULT,
-    "pushing person": CrimeType.ASSAULT,
-    "drop kicking": CrimeType.ASSAULT,
-    "choking person": CrimeType.ASSAULT,
-    "faceplanting": CrimeType.ASSAULT,
-    "fighting": CrimeType.ASSAULT,
-    "sword fighting": CrimeType.ARMED_THREAT,
-    "shooting": CrimeType.ARMED_THREAT,
-    "shooting goal (football)": None,
-    "shooting basketball": None,
-    "throwing axe": CrimeType.ARMED_THREAT,
-    "throwing knife": CrimeType.ARMED_THREAT,
-    "breaking": CrimeType.VANDALISM,
-    "smashing": CrimeType.VANDALISM,
-    "destroying": CrimeType.VANDALISM,
-    "picking fruit": None,
-    "stealing": CrimeType.ROBBERY,
-    "shoplifting": CrimeType.ROBBERY,
+LSTM_TO_CRIME: dict[str, CrimeType | None] = {
+    "Normal": None,
+    "Violencia": CrimeType.ASSAULT,
+    "Robo": CrimeType.ROBBERY,
+    # "Incidentes" consolidates Vandalismo/Arson/RoadAccidents at training time
+    "Incidentes": CrimeType.VANDALISM,
 }

@@ -16,11 +16,13 @@ aiofiles==23.2.1
 psycopg2-binary==2.9.9
 gunicorn==21.2.0
 
-# AI Engine — VideoMAE + ONNX
-torch>=2.3.0
-torchvision>=0.18.0
-transformers>=4.40.0
-onnxruntime>=1.18.0
-opencv-python-headless>=4.9.0
-numpy>=1.26.0
+# AI Engine — YOLO11n + MobileNetV2 + LSTM
+# torch/numpy/opencv fijados: versiones mas recientes no cargan en
+# Windows Server 2016 (WinError 1114 en c10.dll) y opencv 5.x exige numpy>=2
+torch==2.3.1
+torchvision==0.18.1
+ultralytics>=8.3.0
+opencv-python==4.9.0.80
+opencv-python-headless==4.9.0.80
+numpy==1.26.4
 Pillow>=10.3.0

@@ -99,6 +99,14 @@ class WebSocketHub:
         }
         await self._broadcast(message, camera_id=camera_id, timeout=0.1)
 
+    async def broadcast_pa_command(self, command: dict):
+        message = {
+            "type": "pa_command",
+            "data": command,
+            "sent_at": datetime.now(timezone.utc).isoformat(),
+        }
+        await self._broadcast(message, timeout=2.0)
+
     async def broadcast_status(self, status_data: dict):
         message = {
             "type": "status",

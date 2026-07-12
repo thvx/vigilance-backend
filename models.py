@@ -76,7 +76,7 @@ class Alert(Base):
     __table_args__ = (
         Index("ix_alerts_created_at_desc", "created_at", postgresql_using="btree"),
         Index("ix_alerts_camera_id", "camera_id"),
-        Index("ix_alerts_active", "acknowledged", "created_at"),
+        Index("ix_alerts_validation_status", "validation_status", "created_at"),
         Index("ix_alerts_type", "alert_type"),
         Index("ix_alerts_camera_created", "camera_id", "created_at"),
     )
@@ -93,9 +93,35 @@ class Alert(Base):
     thumbnail_url = Column(String, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     acknowledged = Column(Boolean, default=False)
+    # "pending" | "confirmed" | "false_positive" — acknowledged se mantiene
+    # en sync (True si != "pending") para no romper el indice existente.
+    validation_status = Column(String, default="pending", nullable=False)
+    validated_at = Column(DateTime(timezone=True), nullable=True)
 
     camera = relationship("Camera", back_populates="alerts")
     frame = relationship("Frame", back_populates="alerts")
+
+
+class Speaker(Base):
+    __tablename__ = "speakers"
+    __table_args__ = (
+        Index("ix_speakers_camera_id", "camera_id"),
+    )
+
+    id = Column(String, primary_key=True)
+    camera_id = Column(String, ForeignKey("cameras.id"), nullable=True)
+    name = Column(String, nullable=False)
+    ip = Column(String, nullable=False)
+    port = Column(Integer, default=80)
+    server_local_id = Column(String, ForeignKey("servers_local.id"), nullable=True)
+    enabled = Column(Boolean, default=False)
+    status = Column(String, default="unknown")
+    last_ping_ms = Column(Float, nullable=True)
+    last_ping_at = Column(DateTime(timezone=True), nullable=True)
+    volume = Column(Integer, default=100)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    camera = relationship("Camera")
 
 
 class User(Base):

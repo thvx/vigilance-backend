@@ -51,7 +51,7 @@ class AlertRepository:
         result = await self.db.execute(
             select(Alert)
             .options(selectinload(Alert.camera))
-            .where(Alert.acknowledged.is_(False))
+            .where(Alert.validation_status == "pending")
             .order_by(Alert.created_at.desc())
             .limit(limit)
         )
@@ -64,15 +64,15 @@ class AlertRepository:
         page_size: int = 50,
         search: str | None = None,
         alert_type: str | None = None,
-        acknowledged: bool | None = None,
+        validation_status: str | None = None,
     ) -> tuple[list[Alert], int]:
         base_filters = []
         if search:
             base_filters.append(Alert.description.ilike(f"%{search}%"))
         if alert_type:
             base_filters.append(Alert.alert_type == alert_type)
-        if acknowledged is not None:
-            base_filters.append(Alert.acknowledged.is_(acknowledged))
+        if validation_status is not None:
+            base_filters.append(Alert.validation_status == validation_status)
 
         count_query = select(func.count(Alert.id))
         for f in base_filters:
@@ -97,14 +97,9 @@ class AlertRepository:
         return alert
 
     async def acknowledge(self, alert_id: str) -> bool:
-        alert = await self.db.get(Alert, alert_id)
-        if not alert:
-            return False
-        alert.acknowledged = True
-        await self.db.commit()
-        return True
+        return await self.set_validation_status(alert_id, "confirmed") is not None
 
-    async def set_acknowledged(self, alert_id: str, value: bool) -> Alert | None:
+    async def set_validation_status(self, alert_id: str, status: str) -> Alert | None:
         result = await self.db.execute(
             select(Alert)
             .options(selectinload(Alert.camera))
@@ -113,10 +108,23 @@ class AlertRepository:
         alert = result.scalar_one_or_none()
         if not alert:
             return None
-        alert.acknowledged = value
+        alert.validation_status = status
+        alert.acknowledged = status != "pending"
+        alert.validated_at = func.now() if status != "pending" else None
         await self.db.commit()
         await self.db.refresh(alert)
         return alert
+
+    async def delete(self, alert_id: str) -> tuple[str | None, str | None] | None:
+        """Delete the alert row. Returns (clip_url, thumbnail_url) so the
+        caller can remove the underlying files, or None if not found."""
+        alert = await self.db.get(Alert, alert_id)
+        if not alert:
+            return None
+        clip_url, thumbnail_url = alert.clip_url, alert.thumbnail_url
+        await self.db.delete(alert)
+        await self.db.commit()
+        return clip_url, thumbnail_url
 
     async def count_today(self) -> int:
         start_of_day = datetime.now(timezone.utc).replace(

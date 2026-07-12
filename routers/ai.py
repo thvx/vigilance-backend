@@ -24,11 +24,9 @@ async def get_ai_status():
 async def get_ai_metrics():
     status = ai_pipeline.get_status()
 
-    videomae = status.get("videomae", {})
-    onnx = status.get("onnx", {})
-
-    total_preds = videomae.get("total_predictions", 0) + onnx.get("total_predictions", 0)
-    total_anomalies = videomae.get("total_anomalies", 0) + onnx.get("total_anomalies", 0)
+    classifier = status.get("classifier", {})
+    total_preds = classifier.get("total_predictions", 0)
+    total_anomalies = classifier.get("total_anomalies", 0)
     anomaly_rate = total_anomalies / total_preds if total_preds > 0 else 0
 
     return {
@@ -37,17 +35,13 @@ async def get_ai_metrics():
         "total_predictions": total_preds,
         "total_anomalies_detected": total_anomalies,
         "anomaly_rate": round(anomaly_rate, 4),
-        "videomae": {
-            "model": videomae.get("model_id", ""),
-            "device": videomae.get("device", ""),
-            "ready": videomae.get("ready", False),
-            "avg_inference_ms": videomae.get("avg_inference_ms", 0),
-            "predictions": videomae.get("total_predictions", 0),
-        },
-        "onnx": {
-            "ready": onnx.get("ready", False),
-            "avg_inference_ms": onnx.get("avg_inference_ms", 0),
-            "predictions": onnx.get("total_predictions", 0),
+        "classifier": {
+            "model": "yolo11n + mobilenet_v2 + lstm",
+            "device": classifier.get("device", ""),
+            "ready": classifier.get("ready", False),
+            "avg_inference_ms": classifier.get("avg_inference_ms", 0),
+            "predictions": classifier.get("total_predictions", 0),
+            "cameras_buffered": classifier.get("cameras_buffered", 0),
         },
         "clip_buffers": status.get("clip_buffers", {}),
         "timestamp": datetime.now(timezone.utc).isoformat(),

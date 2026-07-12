@@ -1,3 +1,16 @@
-.__pycache__/
+__pycache__/
 *.pyc
+*.pyo
 .env
+
+# Production build output
+vigilance-production/
+app/venv/
+data/pgsql/
+data/garnet/
+services/pgsql/
+services/garnet/
+services/nssm/
+*.exe
+logs/
+backups/

@@ -4,6 +4,8 @@ Centralized configuration — all settings from environment / .env file.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from pydantic import model_validator
 from pydantic_settings import BaseSettings
 
@@ -37,20 +39,28 @@ class Settings(BaseSettings):
     # CORS — empty by default, must be configured per environment
     CORS_ORIGINS: list = []
 
-    # AI Engine
+    # AI Engine — YOLO11n (detector) -> MobileNetV2 (embedding) -> LSTM (classifier)
     AI_ENGINE_ENABLED: bool = True
-    AI_VIDEOMAE_MODEL: str = "MCG-NJU/videomae-base-finetuned-kinetics"
-    AI_ONNX_MODEL_PATH: str = "data/models/crime_classifier.onnx"
+    AI_LSTM_MODEL_PATH: str = "data/models/lstm_model.pt"
+    AI_YOLO_MODEL_PATH: str = "data/models/yolo11n.pt"
     AI_DEVICE: str = "cpu"
-    AI_HALF_PRECISION: bool = False
     AI_INFERENCE_WORKERS: int = 2
-    AI_CONFIDENCE_THRESHOLD: float = 0.40
+    AI_DETECTOR_CONFIDENCE: float = 0.5
+    AI_BUFFER_SIZE: int = 32
+    AI_ALERT_THRESHOLD: float = 0.70
     AI_CLIPS_DIR: str = "data/clips"
+
+    # PA (perifoneo) — audios pre-grabados por categoria, ver services/pa_service.py
+    PA_AUDIO_DIR: str = "data/pa_audio"
 
     # Storage
     MINIO_ENDPOINT: str = "localhost:9000"
     MINIO_USER: str = "minioadmin"
     MINIO_PASSWORD: str = "minioadmin"
+
+    # Production standalone
+    STATIC_FILES_DIR: str = ""
+    DATA_DIR: str = "data"
 
     # Local server auth — no insecure defaults
     LOCAL_SERVER_TOKENS: dict
@@ -65,7 +75,7 @@ class Settings(BaseSettings):
         return self
 
     class Config:
-        env_file = ".env"
+        env_file = str(Path(__file__).parent / ".env")
         case_sensitive = True
         extra = "ignore"
 

@@ -22,7 +22,7 @@ import uvicorn
 from config import settings
 from database import engine, async_session
 from models import Base
-from routers import ingest, alerts, cameras, records, auth, frontend
+from routers import ingest, alerts, cameras, records, auth, frontend, speakers
 from routers import ai as ai_router
 from websocket_hub import ws_hub
 
@@ -132,6 +132,8 @@ app.include_router(cameras.router, prefix="/api/v1/cameras", tags=["cameras"])
 app.include_router(alerts.router, prefix="/api/v1/alerts", tags=["alerts"])
 app.include_router(records.router, prefix="/api/v1/records", tags=["records"])
 app.include_router(ai_router.router, prefix="/api/v1/ai", tags=["ai-engine"])
+app.include_router(speakers.router, prefix="/api/v1/speakers", tags=["speakers"])
+app.include_router(speakers.router, prefix="/api/speakers", tags=["speakers-compat"])
 app.include_router(frontend.router, prefix="/api", tags=["frontend-compat"])
 
 
@@ -150,10 +152,17 @@ async def health_check():
 
 # ── WebSocket ────────────────────────────────────────────────────
 
+from hmac import compare_digest
+
+
+def _is_local_server_token(token: str) -> bool:
+    return any(compare_digest(token, t) for t in settings.LOCAL_SERVER_TOKENS.values())
+
+
 @app.websocket("/ws/{client_id}")
 async def websocket_endpoint(websocket: WebSocket, client_id: str):
     token = websocket.query_params.get("token")
-    if token:
+    if token and not _is_local_server_token(token):
         try:
             jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
         except Exception:
@@ -178,7 +187,7 @@ async def info():
         "name": "Vigilancia Distribuida - Backend Central",
         "version": "2.0.0",
         "architecture": "layered (routers → services → repositories)",
-        "ai_engine": "VideoMAE + ONNX crime classifier",
+        "ai_engine": "YOLO11n + MobileNetV2 + LSTM anomaly classifier",
     }
 
 
@@ -190,6 +199,16 @@ async def get_metrics():
         "metrics": metrics.get_stats(),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+
+
+# ── Frontend SPA (production standalone) ─────────────────────────
+# El mount de "/" atrapa todo lo que matchee primero, asi que debe
+# registrarse al final: despues de /health, /ws/* y /api/v1/*.
+
+if settings.STATIC_FILES_DIR:
+    _spa_dir = Path(settings.STATIC_FILES_DIR)
+    if _spa_dir.exists():
+        app.mount("/", StaticFiles(directory=str(_spa_dir), html=True), name="spa")
 
 
 if __name__ == "__main__":

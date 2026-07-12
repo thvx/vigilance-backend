@@ -1,9 +1,3 @@
-"""
-backend_external/core/schemas.py
-─────────────────────────────────────────────────────────
-Modelos compartidos (eliminando duplicados)
-"""
-
 from pydantic import BaseModel, ConfigDict, Field
 from datetime import datetime
 from typing import Optional, List
